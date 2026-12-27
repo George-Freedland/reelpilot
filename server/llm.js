@@ -29,20 +29,39 @@ export function estimateCost(model, inputTokens, outputTokens) {
 
 export class AiUnavailable extends Error {}
 
-function clientFor(user) {
-  if (user.ai_key_enc) return new Anthropic({ apiKey: decrypt(user.ai_key_enc) });
-  // No saved key: fall back to whatever this machine is already signed in with
-  // (ANTHROPIC_API_KEY or an `ant auth login` profile).
-  try {
-    return new Anthropic();
-  } catch {
-    throw new AiUnavailable('No API key saved. Add one in Settings.');
+/**
+ * Works out which key and model a request runs on.
+ * With no keyId it is the user's active saved key; with no saved key at all it
+ * falls back to whatever this machine is signed in with (ANTHROPIC_API_KEY or
+ * an `ant auth login` profile).
+ * @returns {{ client: Anthropic, model: string, keyId: number | null }}
+ */
+export function credentials(userId, { keyId, model } = {}) {
+  const user = get('SELECT * FROM users WHERE id = ?', userId);
+  const wanted = keyId || user.ai_key_id;
+  const key = wanted ? get('SELECT * FROM ai_keys WHERE id = ? AND user_id = ?', wanted, userId) : null;
+  if (keyId && !key) throw new AiUnavailable('That API key is no longer saved. Pick another one.');
+  let client;
+  if (key) client = new Anthropic({ apiKey: decrypt(key.key_enc) });
+  else {
+    try {
+      client = new Anthropic();
+    } catch {
+      throw new AiUnavailable('No API key saved. Add one in Settings.');
+    }
   }
+  return { client, model: model || key?.model || user.ai_model || DEFAULT_MODEL, keyId: key?.id ?? null };
 }
 
-export async function listModels(user, apiKey) {
+export const savedKeys = (userId) => {
+  const active = get('SELECT ai_key_id FROM users WHERE id = ?', userId)?.ai_key_id;
+  return all('SELECT id, label, provider, key_hint AS hint, model, created_at FROM ai_keys WHERE user_id = ? ORDER BY id', userId)
+    .map((k) => ({ ...k, active: k.id === active }));
+};
+
+export async function listModels(userId, apiKey) {
   try {
-    const client = apiKey ? new Anthropic({ apiKey }) : clientFor(user);
+    const client = apiKey ? new Anthropic({ apiKey }) : credentials(userId).client;
     const out = [];
     for await (const m of client.models.list({ limit: 100 })) {
       const known = price(m.id);
@@ -72,7 +91,16 @@ export function describe(err) {
 }
 
 // Haiku has no server-side refusal fallback; the others do.
-const supportsFallback = (model) => /^claude-(opus|sonnet|fable|mythos)-5/.test(model);
+export const supportsFallback = (model) => /^claude-(opus|sonnet|fable|mythos)-5/.test(model);
+
+export function logUsage(userId, purpose, model, usage) {
+  run(
+    'INSERT INTO ai_usage (user_id, purpose, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?)',
+    userId, purpose, model,
+    (usage?.input_tokens || 0) + (usage?.cache_read_input_tokens || 0) + (usage?.cache_creation_input_tokens || 0),
+    usage?.output_tokens || 0,
+  );
+}
 
 /**
  * One request, one JSON object back.
@@ -81,8 +109,7 @@ const supportsFallback = (model) => /^claude-(opus|sonnet|fable|mythos)-5/.test(
 async function askJson(userId, purpose, { system, prompt, schema, maxTokens = 8000 }) {
   const user = get('SELECT * FROM users WHERE id = ?', userId);
   if (!user?.ai_enabled) throw new AiUnavailable('AI assist is turned off in Settings.');
-  const client = clientFor(user);
-  const model = user.ai_model || DEFAULT_MODEL;
+  const { client, model } = credentials(userId);
 
   const params = {
     model,
@@ -110,12 +137,7 @@ async function askJson(userId, purpose, { system, prompt, schema, maxTokens = 80
     response = await client.messages.create(params);
   }
 
-  run(
-    'INSERT INTO ai_usage (user_id, purpose, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?)',
-    userId, purpose, response.model || model,
-    (response.usage?.input_tokens || 0) + (response.usage?.cache_read_input_tokens || 0) + (response.usage?.cache_creation_input_tokens || 0),
-    response.usage?.output_tokens || 0,
-  );
+  logUsage(userId, purpose, response.model || model, response.usage);
 
   if (response.stop_reason !== 'end_turn') {
     throw new Error(`The model returned no usable answer (${response.stop_reason}).`);

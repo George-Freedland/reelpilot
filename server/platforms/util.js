@@ -54,3 +54,33 @@ export async function clickInViewport(page, selector) {
     return false;
   }, selector);
 }
+
+/** The post links showing on a profile page, newest first as the site lists them. */
+export async function profileLinks(page, url, selector, { timeout = 15000 } = {}) {
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.locator(selector).first().waitFor({ timeout }).catch(() => {});
+    return await page.evaluate((sel) => [...document.querySelectorAll(sel)].slice(0, 40).map((a) => a.href).filter(Boolean), selector);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The link of the post that was just made: the first one on the profile that was
+ * not there before. A pinned or older post is never mistaken for the new one; if
+ * the new one has not shown up after a few looks, the answer is null.
+ */
+export async function newPostLink(page, url, selector, before, key = (href) => href, { tries = 6, pause = 7000 } = {}) {
+  const known = new Set(before.map(key));
+  for (let i = 0; i < tries; i++) {
+    const links = await profileLinks(page, url, selector, { timeout: 12000 });
+    // Nothing was seen beforehand yet several posts are here now: the first look
+    // must have failed, so there is no telling which one is new.
+    if (!known.size && new Set(links.map(key)).size > 1) return null;
+    const fresh = links.find((href) => !known.has(key(href)));
+    if (fresh) return fresh;
+    await page.waitForTimeout(pause);
+  }
+  return null;
+}

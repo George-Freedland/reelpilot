@@ -40,7 +40,7 @@ const publicUser = (u) => ({
   id: u.id,
   email: u.email,
   name: u.name,
-  ai: { enabled: !!u.ai_enabled, model: u.ai_model, hasKey: !!u.ai_key_enc, keyHint: u.ai_key_hint },
+  ai: { enabled: !!u.ai_enabled, model: u.ai_model, keyId: u.ai_key_id ?? null, hasKey: !!u.ai_key_id },
 });
 
 /**

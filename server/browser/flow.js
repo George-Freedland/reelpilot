@@ -178,31 +178,65 @@ export class Flow {
     this.log(`Attached file: ${goal}`);
   }
 
-  /** Replaces the content of an input, textarea or rich-text box. */
+  /**
+   * Replaces the content of an input, textarea or rich-text box, then reads it
+   * back. Rich editors sometimes drop what is typed in their first moments, and a
+   * caption with a line missing must never be posted, so a mismatch is typed
+   * again more slowly and, if it is still wrong, stops the upload.
+   */
   async write(step, goal, selectors, text, options = {}) {
     const loc = await this.find(step, goal, selectors, options);
     if (!loc) return false;
     const plain = await loc.evaluate((el) => el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
-    if (plain) {
-      await loc.fill(text);
-    } else {
-      await loc.click({ timeout: 8000 });
-      await this.page.keyboard.press('ControlOrMeta+A');
-      await this.page.keyboard.press('Backspace');
-      const lines = String(text).split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        // A trailing space closes any hashtag/mention suggestion list, so the
-        // Enter that follows makes a new line instead of picking a suggestion.
-        const line = /[#@][\w]+$/.test(lines[i]) ? `${lines[i]} ` : lines[i];
-        if (line) await this.page.keyboard.insertText(line);
-        if (i < lines.length - 1) {
-          await sleep(120);
-          await this.page.keyboard.press('Enter');
-        }
+    const value = String(text);
+    // A trailing space closes any hashtag/mention suggestion list left open at the end.
+    const endsInTag = /[#@][\w]+$/.test(value);
+    const squash = (t) => String(t || '').replace(/[\s\u200b\u200c\u200d\ufeff]+/g, '');
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (plain) {
+        await loc.fill(endsInTag ? `${value} ` : value);
+      } else {
+        await this.typeRich(loc, value, attempt > 1);
+      }
+      await sleep(350);
+      const got = await (plain ? loc.inputValue() : loc.evaluate((el) => el.innerText)).catch(() => null);
+      if (got === null || squash(got) === squash(value)) {
+        this.log(`Filled: ${goal}`);
+        return true;
+      }
+      if (attempt === 1) this.log(`${goal} did not take the text as typed. Typing it again more slowly.`, 'warn');
+      else throw new Error(`The text typed into ${goal} did not come out as written, so the upload stopped before posting.`);
+    }
+    return true;
+  }
+
+  async typeRich(loc, text, slowly) {
+    try {
+      await loc.click({ timeout: 4000 });
+    } catch {
+      // A tour or banner is lying over the box. Typing only needs focus, not a pointer.
+      await loc.evaluate((el) => el.focus());
+    }
+    // Editors take a moment after the first click before they accept typing.
+    await sleep(slowly ? 900 : 350);
+    await this.page.keyboard.press('ControlOrMeta+A');
+    await this.page.keyboard.press('Backspace');
+    await sleep(slowly ? 500 : 200);
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      // A trailing space closes any hashtag/mention suggestion list, so the
+      // Enter that follows makes a new line instead of picking a suggestion.
+      const line = /[#@][\w]+$/.test(lines[i]) ? `${lines[i]} ` : lines[i];
+      if (line) {
+        if (slowly) await this.page.keyboard.type(line, { delay: 12 });
+        else await this.page.keyboard.insertText(line);
+      }
+      if (i < lines.length - 1) {
+        await sleep(120);
+        await this.page.keyboard.press('Enter');
       }
     }
-    this.log(`Filled: ${goal}`);
-    return true;
   }
 
   /** Waits for any of the selectors to appear; used for "upload finished" and "posted" signals. */
@@ -239,6 +273,9 @@ export class Flow {
     }
     throw new StepError('until', goal);
   }
+
+  /** Keeps a picture of the page at a named moment (set by the queue; a no-op elsewhere). */
+  async snap() {}
 
   async goto(url) {
     await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });

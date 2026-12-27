@@ -64,13 +64,25 @@ export default {
       'ytcp-video-upload-progress:has-text("No issues found")',
     ], { timeout: uploadTimeout(video.size) });
 
+    if (!flow.dryRun) {
+      // Publishing while YouTube is still checking the video brings up a warning,
+      // so give the checks a few minutes to finish first.
+      flow.progress('Waiting for YouTube to finish its checks');
+      await flow.find('checks', 'the "Checks complete" status', [
+        'ytcp-video-upload-progress:has-text("Checks complete")', 'ytcp-video-upload-progress:has-text("No issues found")',
+      ], { optional: true, timeout: 6 * 60e3 });
+    }
     const clicked = await flow.publish('publish', 'the Publish button', ['#done-button', 'ytcp-button#done-button']);
     if (!clicked) return { url: null };
+    await flow.click('publish-anyway', 'the "Publish anyway" button on the still-checking warning', [
+      'ytcp-prechecks-warning-dialog #secondary-action-button', 'ytcp-prechecks-warning-dialog button:has-text("Publish anyway")', 'tp-yt-paper-dialog button:has-text("Publish anyway")',
+    ], { optional: true, timeout: 5000 });
 
     await flow.waitFor('published', 'the "Video published" confirmation', [
       'ytcp-video-share-dialog', 'tp-yt-paper-dialog:has-text("Video published")', 'ytcp-uploads-still-processing-dialog',
     ], { timeout: 90000 });
-    return { url: link ? normalize(link) : null };
+    const shared = await page.locator('ytcp-video-share-dialog a#share-url, ytcp-video-share-dialog a[href*="youtu"]').first().getAttribute('href', { timeout: 3000 }).catch(() => null);
+    return { url: link || shared ? normalize(link || shared) : null };
   },
 
   async metrics(page, post) {

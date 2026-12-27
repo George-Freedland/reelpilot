@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { all, get, run, now } from './db.js';
-import { DIRS, OPTIONS } from './config.js';
+import { DIRS, OPTIONS, BASE_URL } from './config.js';
 import { emit } from './events.js';
-import { withBrowser, closeBrowser } from './browser/manager.js';
+import { withBrowser, closeBrowser, removeProfile } from './browser/manager.js';
 import { Flow } from './browser/flow.js';
 import { platforms, isSignedIn } from './platforms/index.js';
 import { clean, hasAnyMetric } from './platforms/util.js';
@@ -22,7 +22,7 @@ class Canceled extends Error {}
 const active = new Map(); // postId -> { cancel: boolean }
 const busyAccounts = new Set();
 const cooldownUntil = new Map(); // accountId -> timestamp
-export const connecting = new Set(); // accountIds with a sign-in window open
+export const connecting = new Map(); // accountId -> token of its open sign-in window
 const activeWarmups = new Map(); // warmupId -> { cancel: boolean }
 
 const ownerOfProject = (projectId) => get('SELECT user_id FROM projects WHERE id = ?', projectId)?.user_id;
@@ -54,12 +54,24 @@ export function connectAccount(account) {
   if (connecting.has(account.id)) return;
   const userId = ownerOfAccount(account.id);
   const platform = platforms[account.platform];
-  connecting.add(account.id);
+  // The token lets a newer sign-in window for the same account take over
+  // without the older one's clean-up clearing its "waiting" state.
+  const token = Symbol('connect');
+  connecting.set(account.id, token);
   emit(userId, 'changed', { kind: 'account', id: account.id });
 
   withBrowser(account.id, { headless: false, url: platform.loginUrl }, async (session) => {
+    // A second tab names the account, so several sign-in windows open at once
+    // (two Instagram accounts, say) can be told apart from the tab strip.
+    const loginPage = session.context.pages()[0];
+    const nameTab = await session.context.newPage().catch(() => null);
+    if (nameTab) {
+      const query = new URLSearchParams({ name: account.label, platform: platform.name });
+      await nameTab.goto(`${BASE_URL}/account-window?${query}`).catch(() => {});
+      await loginPage?.bringToFront().catch(() => {});
+    }
     const deadline = Date.now() + 15 * 60e3;
-    while (Date.now() < deadline && !session.closed && connecting.has(account.id)) {
+    while (Date.now() < deadline && !session.closed && connecting.get(account.id) === token) {
       if (session.context.pages().length === 0) break; // the person closed the window
       if (await isSignedIn(session.context, platform).catch(() => false)) {
         await sleep(2500); // let the site finish its post-login redirects
@@ -76,9 +88,21 @@ export function connectAccount(account) {
   })
     .catch((err) => console.error(`[connect ${account.id}]`, err.message))
     .finally(() => {
-      connecting.delete(account.id);
+      if (connecting.get(account.id) === token) connecting.delete(account.id);
       emit(userId, 'changed', { kind: 'account', id: account.id });
     });
+}
+
+/**
+ * Forgets the saved sign-in for one account (its Chrome profile only; nothing
+ * changes on the platform) and opens a fresh sign-in window. For when the
+ * window was signed in to the wrong account.
+ */
+export async function reconnectAccount(account) {
+  await cancelConnect(account.id);
+  removeProfile(account.id);
+  run(`UPDATE accounts SET status = 'new', handle = NULL, last_checked_at = NULL WHERE id = ?`, account.id);
+  connectAccount(account);
 }
 
 export function cancelConnect(accountId) {
@@ -217,6 +241,18 @@ async function runPost(post) {
           updatePost(post, { status: 'uploading' });
         }
 
+        // The handle is how a new post is found again afterwards. If it could not be
+        // read when the account was connected, read it now that a window is open.
+        if (!account.handle && platform.detectHandle) {
+          const handle = await platform.detectHandle(page).catch(() => null);
+          if (handle) {
+            account.handle = handle;
+            run('UPDATE accounts SET handle = ? WHERE id = ?', handle, account.id);
+            emit(post.user_id, 'changed', { kind: 'account', id: account.id });
+            log(`Found the account's handle: ${handle}.`);
+          }
+        }
+
         progress('Opening the upload page');
         flow = new Flow({
           page,
@@ -226,11 +262,19 @@ async function runPost(post) {
           ai: makeSelectorHelper(post.user_id, platform.name),
           dryRun: !!post.dry_run,
         });
-        return await platform.upload(flow, {
+        flow.snap = (label) => page.screenshot({ path: shotPath(post.id).replace(/\.png$/, `-${label}.png`) }).then(() => {}, () => {});
+        const outcome = await platform.upload(flow, {
           video,
           account,
           text: { title: post.title, caption: post.caption },
         });
+        if (post.dry_run) {
+          // A picture of the page as it stood before the final click: what would have been posted.
+          await page.waitForTimeout(600);
+          const saved = await page.screenshot({ path: shotPath(post.id) }).then(() => true).catch(() => false);
+          if (saved) run('UPDATE posts SET has_shot = 1 WHERE id = ?', post.id);
+        }
+        return outcome;
       } catch (err) {
         // Keep a picture of where it stopped; it is the fastest way to see why.
         if (!(err instanceof Canceled) && !state.cancel) {
@@ -253,7 +297,11 @@ async function runPost(post) {
   } catch (err) {
     const afterPublish = !!flow?.publishClicked;
     let status = 'failed';
-    let message = err.message;
+    // Browser errors come with a long trace. The first line says what happened;
+    // the rest goes to the step log for whoever wants to dig.
+    const [firstLine, ...trace] = String(err.message || err).split('\n');
+    let message = firstLine.replace(/^\w+\.\w+: /, '').replace(/^Timeout (\d+)ms exceeded\.?$/, 'A step on the page did not respond in time.');
+    if (trace.length) log(trace.join('\n').slice(0, 3000), 'detail');
     if (err instanceof NeedsLogin) {
       status = 'needs_login';
       message = `${account.label} is signed out of ${platform.name}. Connect it again, then retry.`;
@@ -265,10 +313,12 @@ async function runPost(post) {
     } else if (afterPublish) {
       // The final click happened, so the post may exist. Retrying blindly could post twice.
       status = 'unconfirmed';
-      message = `The post button was clicked but the confirmation never showed (${err.message}). Check the account before retrying.`;
+      message = err.plain ? err.message : `The post button was clicked but the confirmation never showed (${err.message}). Check the account before retrying.`;
     }
     if (message) log(message, 'error');
-    updatePost(post, { status, progress: '', error: message, finished_at: now(), ai_calls: flow?.aiCalls || 0 });
+    // A platform that accepted the post gives its link even when it is not showing yet.
+    const link = afterPublish && typeof err.url === 'string' ? { post_url: err.url } : {};
+    updatePost(post, { status, progress: '', error: message, finished_at: now(), ai_calls: flow?.aiCalls || 0, ...link });
   }
 }
 
@@ -333,14 +383,16 @@ export async function refreshMetrics(postIds) {
   }
 
   await Promise.all([...byAccount].map(([accountId, group]) =>
-    withBrowser(accountId, { headless: OPTIONS.headlessMetrics }, async (session) => {
+    // Some sites will not load in a hidden browser; those get a normal window.
+    withBrowser(accountId, { headless: OPTIONS.headlessMetrics && !platforms[group[0].platform].needsWindow }, async (session) => {
       const page = await session.page();
+      const account = get('SELECT * FROM accounts WHERE id = ?', accountId);
       for (const post of group) {
         const platform = platforms[post.platform];
         let metrics = null;
         let source = 'page';
         try {
-          metrics = clean(await platform.metrics(page, post));
+          metrics = clean(await platform.metrics(page, post, account));
           if (!hasAnyMetric(metrics)) {
             // The scripted reader found nothing; let the model read the page text if AI is on.
             const user = get('SELECT ai_enabled FROM users WHERE id = ?', post.user_id);

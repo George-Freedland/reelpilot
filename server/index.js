@@ -15,6 +15,17 @@ app.use('/api/auth', authRouter);
 app.use('/api', api);
 app.use('/api', (req, res) => res.status(404).json({ error: 'No such endpoint.' }));
 
+// The tab that names the account in each sign-in window (see worker.connectAccount).
+app.get('/account-window', (req, res) => {
+  const esc = (v) => String(v || '').slice(0, 120).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const name = esc(req.query.name) || 'this account';
+  res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${name} \u2190 this window</title>
+<style>body{font:17px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#0f1117;color:#e8eaf0;text-align:center}
+h1{font-size:40px;margin:0 0 8px}p{color:#98a1b3;max-width:520px;margin:6px auto}</style></head>
+<body><div><p>This Chrome window is only for</p><h1>${name}</h1>
+<p>Sign in to ${esc(req.query.platform) || 'the platform'} on the other tab with the account that belongs here. The window closes by itself once you are in.</p></div></body></html>`);
+});
+
 if (OPTIONS.sandbox) app.use('/sandbox', sandboxSite);
 
 app.use(express.static(path.join(ROOT, 'public')));

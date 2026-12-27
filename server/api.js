@@ -1,7 +1,6 @@
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { all, get, run, db, now } from './db.js';
 import { DIRS } from './config.js';
@@ -10,10 +9,12 @@ import { encrypt, hashPassword, verifyPassword, randomToken, sha256 } from './cr
 import { subscribe, emit } from './events.js';
 import { platforms, platformList } from './platforms/index.js';
 import { compose } from './captions.js';
-import { probe, makeThumb, thumbPath, isVideoFile, readSidecars } from './media.js';
+import { thumbPath, isVideoFile, readSidecars } from './media.js';
 import { removeProfile } from './browser/manager.js';
 import * as worker from './worker.js';
 import * as llm from './llm.js';
+import * as assistant from './assistant.js';
+import { addVideo, createBatch, createWarmup, expandHome, videoFolderPath } from './library.js';
 
 export const api = express.Router();
 api.use(requireUser);
@@ -51,7 +52,7 @@ api.get('/projects', (req, res) => {
         (SELECT COUNT(*) FROM posts x WHERE x.project_id = p.id AND x.status = 'published') AS published
        FROM projects p WHERE p.user_id = ? ORDER BY p.name COLLATE NOCASE`,
       req.user.id,
-    ),
+    ).map((p) => ({ ...p, videoFolder: videoFolderPath(p), system: undefined })),
   });
 });
 
@@ -69,8 +70,24 @@ api.post('/projects', (req, res) => {
 api.patch('/projects/:projectId', (req, res) => {
   const p = project(req);
   const name = str(req.body.name ?? p.name, 60) || p.name;
+  if (get('SELECT 1 FROM projects WHERE user_id = ? AND name = ? COLLATE NOCASE AND id != ?', req.user.id, name, p.id)) {
+    throw bad('You already have a project with that name.');
+  }
   const color = /^#[0-9a-f]{6}$/i.test(req.body.color || '') ? req.body.color : p.color;
-  run('UPDATE projects SET name = ?, color = ? WHERE id = ?', name, color, p.id);
+  // Where videos made in this project are saved. Empty goes back to the default folder.
+  let videoDir = p.video_dir;
+  if (req.body.videoDir !== undefined) {
+    const wanted = str(req.body.videoDir, 1000);
+    videoDir = wanted ? path.resolve(expandHome(wanted)) : null;
+    if (videoDir) {
+      try {
+        fs.mkdirSync(videoDir, { recursive: true });
+      } catch (err) {
+        throw bad(`That folder cannot be created: ${err.message}`);
+      }
+    }
+  }
+  run('UPDATE projects SET name = ?, color = ?, video_dir = ? WHERE id = ?', name, color, videoDir, p.id);
   res.json({ project: get('SELECT * FROM projects WHERE id = ?', p.id) });
 });
 
@@ -136,6 +153,15 @@ api.post('/accounts/:id/connect', (req, res) => {
   res.json({ ok: true });
 });
 
+api.post('/accounts/:id/reconnect', async (req, res) => {
+  const a = account(req);
+  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status IN ('uploading', 'warming_up')`, a.id)) {
+    throw bad('An upload is running on this account. Cancel it first.');
+  }
+  await worker.reconnectAccount(a);
+  res.json({ ok: true });
+});
+
 api.post('/accounts/:id/connect/cancel', async (req, res) => {
   await worker.cancelConnect(account(req).id);
   res.json({ ok: true });
@@ -172,23 +198,6 @@ const upload = multer({
   fileFilter: (req, file, cb) => cb(null, isVideoFile(file.originalname)),
 });
 
-async function addVideo(projectId, filePath, originalName, managed, meta = {}) {
-  const info = await probe(filePath);
-  const { lastInsertRowid } = run(
-    `INSERT INTO videos (project_id, file_path, managed, original_name, title, description, hashtags, duration, width, height, size)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    projectId, filePath, managed ? 1 : 0, originalName,
-    str(meta.title, 300) || prettyName(originalName), str(meta.description), str(meta.hashtags, 1000),
-    info.duration, info.width, info.height, info.size,
-  );
-  if (await makeThumb(filePath, lastInsertRowid, info.duration)) {
-    run('UPDATE videos SET has_thumb = 1 WHERE id = ?', lastInsertRowid);
-  }
-  return get('SELECT * FROM videos WHERE id = ?', lastInsertRowid);
-}
-
-const prettyName = (file) => file.replace(/\.[^.]+$/, '').replace(/^\d+[-_ ]+/, '').replace(/[-_]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
-
 function removeVideoFiles(v) {
   if (v.managed) fs.rmSync(v.file_path, { force: true });
   fs.rmSync(thumbPath(v.id), { force: true });
@@ -222,11 +231,18 @@ api.post('/projects/:projectId/videos', (req, res, next) => { project(req); next
 api.post('/projects/:projectId/videos/import', async (req, res) => {
   const p = project(req);
   let dir = str(req.body.dir, 1000);
-  if (!dir) throw bad('Enter a folder path.');
-  if (dir.startsWith('~')) dir = path.join(os.homedir(), dir.slice(1));
-  dir = path.resolve(dir);
-  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw bad(`That folder does not exist: ${dir}`);
-  const names = fs.readdirSync(dir).filter(isVideoFile).sort();
+  if (!dir) throw bad('Enter the path of a folder or a video file.');
+  // Paths copied from Finder or a terminal often arrive quoted or with escaped spaces.
+  dir = path.resolve(expandHome(dir.replace(/^(['"])(.*)\1$/, '$2').replace(/\\ /g, ' ')));
+  if (!fs.existsSync(dir)) throw bad(`Nothing is at that path: ${dir}`);
+  // One video file is fine too: only that file is added, with captions from its folder.
+  let only = null;
+  if (fs.statSync(dir).isFile()) {
+    if (!isVideoFile(dir)) throw bad('That file is not a video (mp4, mov, m4v, webm).');
+    only = path.basename(dir);
+    dir = path.dirname(dir);
+  }
+  const names = only ? [only] : fs.readdirSync(dir).filter(isVideoFile).sort();
   if (!names.length) throw bad('No video files (mp4, mov, m4v, webm) in that folder.');
   const meta = readSidecars(dir, names);
   const videos = [];
@@ -321,50 +337,11 @@ const POST_SELECT = `
 
 api.post('/projects/:projectId/batches', (req, res) => {
   const p = project(req);
-  const videoIds = [...new Set((req.body.videoIds || []).map(Number))];
-  const accountIds = [...new Set((req.body.accountIds || []).map(Number))];
-  if (!videoIds.length) throw bad('Pick at least one video.');
-  if (!accountIds.length) throw bad('Pick at least one account.');
-  const videos = videoIds.map((id) => get('SELECT * FROM videos WHERE id = ? AND project_id = ?', id, p.id) || raise(bad('One of the videos is not in this project.')));
-  const accounts = accountIds.map((id) => get('SELECT * FROM accounts WHERE id = ? AND project_id = ?', id, p.id) || raise(bad('One of the accounts is not in this project.')));
-
-  const dryRun = req.body.dryRun ? 1 : 0;
-  const warmup = Math.max(0, Math.min(worker.WARMUP_LIMITS.minutes, Number(req.body.warmupMinutes) || 0));
-  let scheduledAt = null;
-  if (req.body.scheduledAt) {
-    const when = new Date(req.body.scheduledAt);
-    if (Number.isNaN(when.getTime())) throw bad('The scheduled time is not a valid date.');
-    if (when.getTime() > Date.now()) scheduledAt = when.toISOString();
-  }
-  const name = str(req.body.name, 100) || `${videos.length} video${videos.length > 1 ? 's' : ''} to ${accounts.length} account${accounts.length > 1 ? 's' : ''}`;
-
-  const created = db.transaction(() => {
-    const { lastInsertRowid: batchId } = run(
-      'INSERT INTO batches (project_id, name, dry_run, warmup_minutes, scheduled_at) VALUES (?, ?, ?, ?, ?)',
-      p.id, name, dryRun, warmup, scheduledAt,
-    );
-    const warmed = new Set();
-    const ids = [];
-    // Video by video, so each clip lands everywhere before the next one starts.
-    for (const v of videos) {
-      for (const a of accounts) {
-        const text = compose(a.platform, v);
-        // Warm up once per account, before its first post in this batch.
-        const doWarmup = warmup > 0 && !dryRun && platforms[a.platform].feed && !warmed.has(a.id);
-        warmed.add(a.id);
-        const { lastInsertRowid } = run(
-          `INSERT INTO posts (batch_id, project_id, video_id, account_id, platform, title, caption, dry_run, warmup_minutes, scheduled_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          batchId, p.id, v.id, a.id, a.platform, text.title, text.caption, dryRun, doWarmup ? warmup : 0, scheduledAt,
-        );
-        ids.push(Number(lastInsertRowid));
-      }
-    }
-    return { batchId: Number(batchId), postIds: ids };
-  })();
-
-  worker.kick();
-  res.json(created);
+  const { batchId, postIds } = createBatch(p, {
+    videoIds: req.body.videoIds, accountIds: req.body.accountIds, dryRun: req.body.dryRun,
+    warmupMinutes: req.body.warmupMinutes, scheduledAt: req.body.scheduledAt, name: req.body.name,
+  });
+  res.json({ batchId, postIds });
 });
 
 api.get('/projects/:projectId/posts', (req, res) => {
@@ -495,16 +472,7 @@ api.get('/projects/:projectId/warmups', (req, res) => {
 
 api.post('/accounts/:id/warmups', (req, res) => {
   const a = account(req);
-  if (!platforms[a.platform].feed) throw bad(`${platforms[a.platform].name} has no short-video feed to warm up on.`);
-  const L = worker.WARMUP_LIMITS;
-  const minutes = Math.max(0.1, Math.min(L.minutes, Number(req.body.minutes) || 3));
-  const likeChance = Math.max(0, Math.min(L.likeChance, Number(req.body.likeChance) || 0));
-  const maxLikes = Math.max(0, Math.min(L.maxLikes, Math.round(Number(req.body.maxLikes) || 0)));
-  const { lastInsertRowid } = run(
-    'INSERT INTO warmups (account_id, minutes, like_chance, max_likes) VALUES (?, ?, ?, ?)', a.id, minutes, likeChance, maxLikes,
-  );
-  worker.startWarmup(Number(lastInsertRowid));
-  res.json({ id: Number(lastInsertRowid) });
+  res.json({ id: createWarmup(a, req.body).id });
 });
 
 api.post('/warmups/:id/cancel', (req, res) => {
@@ -521,6 +489,8 @@ api.post('/warmups/:id/cancel', (req, res) => {
 api.get('/settings', (req, res) => {
   res.json({
     user: publicUser(get('SELECT * FROM users WHERE id = ?', req.user.id)),
+    keys: llm.savedKeys(req.user.id),
+    knownModels: llm.KNOWN_MODELS,
     usage: llm.usageSummary(req.user.id),
     tokens: all('SELECT id, name, hint, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY id DESC', req.user.id),
     learnedSelectors: get('SELECT COUNT(*) AS n FROM learned_selectors').n,
@@ -528,30 +498,111 @@ api.get('/settings', (req, res) => {
 });
 
 api.get('/settings/models', async (req, res) => {
-  res.json(await llm.listModels(get('SELECT * FROM users WHERE id = ?', req.user.id)));
+  res.json(await llm.listModels(req.user.id));
 });
 
+const modelName = (value, fallback) => {
+  const model = str(value ?? fallback, 80) || llm.DEFAULT_MODEL;
+  if (!/^[\w.:@-]+$/.test(model)) throw bad('That model name is not valid.');
+  return model;
+};
+const ownKey = (req) => get('SELECT * FROM ai_keys WHERE id = ? AND user_id = ?', req.params.id, req.user.id) || raise(notFound('That key is not saved.'));
+const keysAnswer = (req) => ({ keys: llm.savedKeys(req.user.id), user: publicUser(get('SELECT * FROM users WHERE id = ?', req.user.id)) });
+
+async function saveKey(userId, { label, apiKey, model }) {
+  const key = str(apiKey, 400);
+  if (!key) throw bad('Paste an API key.');
+  try {
+    await llm.testKey(key); // listing models is free
+  } catch (err) {
+    throw bad(llm.describe(err));
+  }
+  const count = get('SELECT COUNT(*) AS n FROM ai_keys WHERE user_id = ?', userId).n;
+  const { lastInsertRowid } = run(
+    'INSERT INTO ai_keys (user_id, label, key_enc, key_hint, model) VALUES (?, ?, ?, ?, ?)',
+    userId, str(label, 40) || `Key ${count + 1}`, encrypt(key), `${key.slice(0, 7)}…${key.slice(-4)}`, modelName(model, llm.DEFAULT_MODEL),
+  );
+  // The first saved key becomes the one in use.
+  if (!get('SELECT ai_key_id FROM users WHERE id = ?', userId).ai_key_id) run('UPDATE users SET ai_key_id = ? WHERE id = ?', lastInsertRowid, userId);
+  return Number(lastInsertRowid);
+}
+
+api.post('/settings/keys', async (req, res) => {
+  await saveKey(req.user.id, req.body);
+  res.json(keysAnswer(req));
+});
+
+api.patch('/settings/keys/:id', (req, res) => {
+  const k = ownKey(req);
+  run('UPDATE ai_keys SET label = ?, model = ? WHERE id = ?', str(req.body.label ?? k.label, 40) || k.label, modelName(req.body.model, k.model), k.id);
+  if (req.body.active) run('UPDATE users SET ai_key_id = ? WHERE id = ?', k.id, req.user.id);
+  res.json(keysAnswer(req));
+});
+
+api.delete('/settings/keys/:id', (req, res) => {
+  const k = ownKey(req);
+  run('DELETE FROM ai_keys WHERE id = ?', k.id);
+  const u = get('SELECT ai_key_id FROM users WHERE id = ?', req.user.id);
+  if (u.ai_key_id === k.id) {
+    const next = get('SELECT id FROM ai_keys WHERE user_id = ? ORDER BY id LIMIT 1', req.user.id);
+    run('UPDATE users SET ai_key_id = ? WHERE id = ?', next?.id ?? null, req.user.id);
+  }
+  res.json(keysAnswer(req));
+});
+
+// Turns the background AI assist on or off. `apiKey` is still accepted here so
+// older scripts keep working: it is saved as one more key and made active.
 api.put('/settings/ai', async (req, res) => {
   const u = get('SELECT * FROM users WHERE id = ?', req.user.id);
-  let { ai_key_enc: keyEnc, ai_key_hint: hint } = u;
-  if (req.body.apiKey === null) {
-    keyEnc = null;
-    hint = null;
-  } else if (typeof req.body.apiKey === 'string' && req.body.apiKey.trim()) {
-    const key = req.body.apiKey.trim();
-    try {
-      await llm.testKey(key);
-    } catch (err) {
-      throw bad(llm.describe(err));
-    }
-    keyEnc = encrypt(key);
-    hint = `${key.slice(0, 7)}…${key.slice(-4)}`;
+  if (typeof req.body.apiKey === 'string' && req.body.apiKey.trim()) {
+    const id = await saveKey(u.id, { label: 'Default', apiKey: req.body.apiKey, model: req.body.model });
+    run('UPDATE users SET ai_key_id = ? WHERE id = ?', id, u.id);
   }
-  const model = str(req.body.model ?? u.ai_model, 80) || llm.DEFAULT_MODEL;
-  if (!/^[\w.:@-]+$/.test(model)) throw bad('That model name is not valid.');
+  const model = modelName(req.body.model, u.ai_model);
   const enabled = req.body.enabled === undefined ? u.ai_enabled : req.body.enabled ? 1 : 0;
-  run('UPDATE users SET ai_enabled = ?, ai_model = ?, ai_key_enc = ?, ai_key_hint = ? WHERE id = ?', enabled, model, keyEnc, hint, u.id);
+  run('UPDATE users SET ai_enabled = ?, ai_model = ? WHERE id = ?', enabled, model, u.id);
   res.json({ user: publicUser(get('SELECT * FROM users WHERE id = ?', u.id)) });
+});
+
+// --- assistant chats ----------------------------------------------------------------
+
+const chat = (req, id = req.params.id) => get('SELECT * FROM chats WHERE id = ? AND user_id = ?', id, req.user.id) || raise(notFound('Chat not found.'));
+const chatAction = (fn) => (req, res) => {
+  const c = chat(req);
+  try {
+    fn(c, req);
+  } catch (err) {
+    throw err instanceof HttpError ? err : bad(llm.describe(err));
+  }
+  res.json(assistant.view(chat(req)));
+};
+
+api.get('/projects/:projectId/chats', (req, res) => {
+  const p = project(req);
+  res.json({ chats: all('SELECT id, title, status, updated_at FROM chats WHERE project_id = ? AND user_id = ? ORDER BY updated_at DESC LIMIT 50', p.id, req.user.id) });
+});
+
+api.post('/projects/:projectId/chats', (req, res) => {
+  res.json(assistant.view(assistant.createChat(req.user.id, project(req))));
+});
+
+api.get('/chats/:id', (req, res) => res.json(assistant.view(chat(req))));
+
+api.post('/chats/:id/messages', chatAction((c, req) => {
+  const text = str(req.body.text, 20000);
+  if (!text) throw bad('Write a message first.');
+  const keyId = req.body.keyId ? Number(req.body.keyId) : null;
+  assistant.send(c, { text, keyId, model: req.body.model ? modelName(req.body.model) : null });
+}));
+
+api.post('/chats/:id/approval', chatAction((c, req) => assistant.resolveApproval(c, req.body.approve === true)));
+api.post('/chats/:id/stop', chatAction((c) => assistant.stop(c)));
+
+api.delete('/chats/:id', (req, res) => {
+  const c = chat(req);
+  assistant.forget(c.id);
+  run('DELETE FROM chats WHERE id = ?', c.id);
+  res.json({ ok: true });
 });
 
 api.put('/settings/profile', (req, res) => {

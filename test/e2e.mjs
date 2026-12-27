@@ -19,7 +19,8 @@ const dataDir = path.join(tmp, 'data');
 const clipsDir = path.join(tmp, 'clips');
 fs.mkdirSync(clipsDir);
 
-const env = { ...process.env, PORT: String(PORT), REELPILOT_DATA: dataDir, REELPILOT_HEADLESS: '1' };
+// The assistant's model is replaced by a scripted stand-in, so the run needs no API key.
+const env = { ...process.env, PORT: String(PORT), REELPILOT_DATA: dataDir, REELPILOT_HEADLESS: '1', REELPILOT_AI_STANDIN: 'test/standin-model.mjs' };
 const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'inherit'] });
 let cookie = '';
 
@@ -180,6 +181,65 @@ try {
   });
   step('a broken selector is repaired once by the AI helper and remembered');
 
+  // --- assistant -------------------------------------------------------------------------
+  // Only the model is a stand-in (test/standin-model.mjs). The render, the library,
+  // the approval step and the upload are the real thing.
+  const { chat } = await call('POST', `/api/projects/${project.id}/chats`);
+  const chatIs = (status) => waitFor(`the assistant to be ${status}`, async () => {
+    const v = await call('GET', `/api/chats/${chat.id}`);
+    if (v.chat.status === 'error') throw new Error(`assistant failed: ${v.chat.error}`);
+    return v.chat.status === status && v;
+  }, 120000);
+  const lastTool = (v, name) => v.items.filter((i) => i.kind === 'tool' && i.name === name).at(-1);
+
+  await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Make a short video' });
+  let talk = await chatIs('idle');
+  const made = lastTool(talk, 'create_video');
+  assert.equal(made.state, 'done');
+  assert.equal(fs.realpathSync(path.dirname(made.result.file)), fs.realpathSync(path.join(dataDir, 'generated', `project-${project.id}`)), 'saved in the project video folder');
+  assert.ok(fs.statSync(made.result.file).size > 10000);
+  assert.ok(fs.existsSync(made.result.file.replace(/\.mp4$/, '.json')), 'the storyboard is kept next to the video');
+  const inLibrary = (await call('GET', `/api/projects/${project.id}/videos`)).videos.find((v) => v.id === made.video.id);
+  assert.equal(inLibrary.title, 'Stand-in demo video');
+  assert.equal(inLibrary.hashtags, '#test #demo');
+  step(`the assistant made a ${made.result.seconds}s video, saved it to the project folder and added it to the library`);
+
+  // Posting for real waits for the person; declining posts nothing.
+  const postCount = async () => (await call('GET', `/api/projects/${project.id}/posts`)).posts.length;
+  const before = await postCount();
+  await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it' });
+  talk = await chatIs('awaiting_approval');
+  assert.match(lastTool(talk, 'start_upload').approval.title, new RegExp(`Post 1 video to 1 ${project.name} account`));
+  await assert.rejects(call('POST', `/api/chats/${chat.id}/messages`, { text: 'hello?' }), /409|400/);
+  await call('POST', `/api/chats/${chat.id}/approval`, { approve: false });
+  talk = await chatIs('idle');
+  assert.equal(lastTool(talk, 'start_upload').state, 'error');
+  assert.equal(await postCount(), before);
+
+  await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it' });
+  await chatIs('awaiting_approval');
+  await call('POST', `/api/chats/${chat.id}/approval`, { approve: true });
+  talk = await chatIs('idle');
+  const started = lastTool(talk, 'start_upload');
+  assert.equal(started.state, 'done');
+  assert.equal(started.result.queuedPosts, 1);
+  const chatPost = await waitFor('the assistant\'s post to finish', async () => {
+    const { post } = await call('GET', `/api/posts/${started.result.postIds[0]}`);
+    return !['queued', 'uploading'].includes(post.status) && post;
+  });
+  assert.equal(chatPost.status, 'published');
+  assert.equal(await postCount(), before + 1);
+
+  // A dry run needs no approval.
+  await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it as a dry run' });
+  talk = await chatIs('idle');
+  assert.equal(lastTool(talk, 'start_upload').result.dryRun, true);
+  await waitFor('the dry run to finish', async () => {
+    const { post } = await call('GET', `/api/posts/${lastTool(talk, 'start_upload').result.postIds[0]}`);
+    return !['queued', 'uploading'].includes(post.status) && post;
+  });
+  step('the assistant posts only after approval; declining posts nothing; a dry run needs none');
+
   // --- signed-out account ---------------------------------------------------------------
   fs.rmSync(profile, { recursive: true, force: true });
   await call('POST', `/api/posts/${dryPost.id}/retry`, { dryRun: false });
@@ -195,6 +255,8 @@ try {
   cookie = '';
   await call('POST', '/api/auth/register', { email: 'other@example.com', password: 'another pass' });
   await assert.rejects(call('GET', `/api/projects/${project.id}/posts`), /404/);
+  await assert.rejects(call('GET', `/api/chats/${chat.id}`), /404/);
+  await assert.rejects(call('POST', `/api/chats/${chat.id}/approval`, { approve: true }), /404/);
   cookie = mine;
   await call('POST', '/api/auth/logout');
   await assert.rejects(call('GET', '/api/projects'), /401/);

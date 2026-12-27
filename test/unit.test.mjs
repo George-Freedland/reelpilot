@@ -91,3 +91,81 @@ test('secrets round-trip and passwords verify', () => {
   assert.ok(verifyPassword('correct horse', hash));
   assert.ok(!verifyPassword('wrong horse', hash));
 });
+
+// --- videos the assistant makes ---------------------------------------------------------
+
+const { normalizeStoryboard, storyboardHtml, DEFAULT_STYLE } = await import('../server/studio/render.js');
+
+test('a storyboard is tidied, timed and limited', () => {
+  const sb = normalizeStoryboard({
+    scenes: [
+      { headline: '  Find   *investors* ', bullets: ['a', '', 'b', 'c', 'd', 'e'], seconds: 99, animation: 'spin' },
+      { headline: 'Second scene with a few more words to read', align: 'left', animation: 'zoom' },
+    ],
+    style: { accent: 'not-a-colour', brand: 'SeedHub' },
+  });
+  assert.equal(sb.format, 'vertical');
+  assert.deepEqual([sb.width, sb.height], [1080, 1920]);
+  assert.equal(sb.scenes[0].headline, 'Find *investors*');
+  assert.deepEqual(sb.scenes[0].bullets, ['a', 'b', 'c', 'd']);
+  assert.equal(sb.scenes[0].seconds, 12, 'a scene is capped at 12 seconds');
+  assert.equal(sb.scenes[0].animation, 'rise', 'an unknown animation falls back');
+  assert.equal(sb.scenes[1].align, 'left');
+  assert.ok(sb.scenes[1].seconds > 3, 'a scene with no length gets time to be read');
+  assert.equal(sb.duration, sb.scenes[0].seconds + sb.scenes[1].seconds);
+  assert.equal(sb.style.accent, DEFAULT_STYLE.accent, 'a bad colour is ignored');
+
+  assert.throws(() => normalizeStoryboard({ scenes: [] }), /at least one scene/);
+  assert.throws(() => normalizeStoryboard({ scenes: [{ body: 'no headline' }] }), /headline or an image/);
+  assert.throws(() => normalizeStoryboard({ scenes: Array.from({ length: 25 }, () => ({ headline: 'x' })) }), /At most/);
+  assert.throws(() => normalizeStoryboard({ scenes: Array.from({ length: 11 }, () => ({ headline: 'x', seconds: 12 })) }), /limit is/);
+});
+
+test('a storyboard can only use files from the project video folder', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'reelpilot-assets-'));
+  fs.writeFileSync(path.join(folder, 'logo.png'), 'png');
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'reelpilot-other-')), 'secret.png');
+  fs.writeFileSync(outside, 'png');
+  fs.symlinkSync(outside, path.join(folder, 'link.png'));
+  const one = (image) => normalizeStoryboard({ scenes: [{ image }] }, { assetsDir: folder });
+
+  assert.equal(one('logo.png').scenes[0].image, fs.realpathSync(path.join(folder, 'logo.png')));
+  assert.throws(() => one('../secret.png'));
+  assert.throws(() => one(outside));
+  assert.throws(() => one('link.png'), 'a link that points outside the folder is refused');
+  assert.throws(() => one('missing.png'));
+  assert.throws(() => normalizeStoryboard({ scenes: [{ headline: 'x' }], audio: 'logo.png' }, { assetsDir: folder }), 'a picture is not music');
+});
+
+test('text from a storyboard is escaped in the page that is filmed', () => {
+  const html = storyboardHtml(normalizeStoryboard({
+    scenes: [{ kicker: '<script>alert(1)</script>', headline: 'Fast & *easy* <b>', bullets: ['"quoted"'] }],
+    style: { brand: '</style><img src=x onerror=alert(1)>' },
+  }));
+  assert.ok(!html.includes('<script>alert(1)'));
+  assert.ok(!html.includes('<img src=x'));
+  assert.ok(html.includes('<em>easy</em>'), 'the *highlight* is kept');
+});
+
+test('the new post link is the one that was not on the profile before', async () => {
+  const { profileLinks, newPostLink } = await import('../server/platforms/util.js');
+  const fakePage = (lists) => {
+    let looks = 0;
+    return {
+      goto: async () => {},
+      locator: () => ({ first: () => ({ waitFor: async () => {} }) }),
+      evaluate: async () => lists[Math.min(looks++, lists.length - 1)],
+      waitForTimeout: async () => {},
+    };
+  };
+  const id = (href) => /status\/(\d+)/.exec(href)[1];
+  const pinned = ['https://x.com/a/status/1', 'https://x.com/a/status/2'];
+  // The pinned post stays first; the new one shows up on a later look.
+  const page = fakePage([pinned, pinned, ['https://x.com/a/status/1', 'https://x.com/a/status/9/analytics', 'https://x.com/a/status/2']]);
+  const before = await profileLinks(page, 'u', 's');
+  assert.equal(id(await newPostLink(page, 'u', 's', before, id)), '9');
+  // Nothing new ever shows: no link, rather than an old post's.
+  assert.equal(await newPostLink(fakePage([pinned]), 'u', 's', pinned, id, { tries: 2, pause: 0 }), null);
+  // The first look failed, so there is no telling which post is new.
+  assert.equal(await newPostLink(fakePage([pinned]), 'u', 's', [], id, { tries: 2, pause: 0 }), null);
+});

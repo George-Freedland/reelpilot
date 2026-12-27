@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount } from './util.js';
+import { parseCount, profileLinks, newPostLink } from './util.js';
 
 export default {
   id: 'tiktok',
@@ -19,11 +19,16 @@ export default {
 
   async upload(flow, { video, text, account }) {
     const { page } = flow;
+    // What is already on the profile, so the new video can be told apart afterwards.
+    const before = !flow.dryRun && account.handle ? await profileLinks(page, profilePage(account.handle), VIDEO_LINK) : [];
+    // How many posts TikTok Studio lists now. A real post must make this go up.
+    const postsBefore = flow.dryRun ? null : await studioPostCount(page);
     await flow.goto('https://www.tiktok.com/tiktokstudio/upload?from=webapp');
     await flow.attach('file', 'the video file chooser', [
       'input[type="file"][accept*="video"]', 'input[type="file"]',
     ], video.file_path, { timeout: 40000 });
     flow.progress('Uploading the file');
+    await closeTour(flow);
 
     // The caption box appears as soon as the upload starts, prefilled with the file name.
     await flow.write('caption', 'the caption box', [
@@ -37,6 +42,21 @@ export default {
     ], { timeout: uploadTimeout(video.size) });
     await flow.sleep(1500);
 
+    await closeTour(flow);
+    // TikTok's own answers to the post request, so a refusal is reported in its words.
+    const answers = [];
+    let acceptedId = null;
+    const onResponse = async (res) => {
+      const req = res.request();
+      if (req.method() !== 'POST' || !/tiktok\.com/.test(res.url()) || !/\/post\/|\/project\/|publish|item\/create|commit/i.test(res.url())) return;
+      const body = await res.text().catch(() => '');
+      answers.push(`${res.status()} ${new URL(res.url()).pathname} ${body.replace(/\s+/g, ' ').slice(0, 600)}`);
+      // An accepted post comes back with its id, which is also its link.
+      const ok = /"item_id":"(\d+)","status_code":0\b/.exec(body) || /"status_code":0\b[^{}]*"item_id":"(\d+)"/.exec(body);
+      if (ok) acceptedId = ok[1];
+    };
+    if (!flow.dryRun) page.on('response', onResponse);
+
     const clicked = await flow.publish('publish', 'the Post button', [
       'button[data-e2e="post_video_button"]', 'button:text-is("Post")',
     ], { timeout: uploadTimeout(video.size) });
@@ -47,12 +67,49 @@ export default {
       'button:text-is("Post now")', 'div[role="dialog"] button:has-text("Post now")',
     ], { optional: true, timeout: 6000 });
 
-    await flow.until('the "published" confirmation', async () =>
-      /tiktokstudio\/content|\/manage/.test(page.url())
-      || page.locator('text=/Video published|has been uploaded|Your video is being uploaded|Manage posts/i').first().isVisible(),
-    180000);
+    // TikTok sends the post in the background after it shows the post list, so
+    // the page must be left alone: reloading or closing it here drops the post.
+    flow.progress('Waiting for TikTok to list the new post');
+    const countOnPage = async () => {
+      const text = await page.locator('text=/^Posts\\s*\\d+$/').first().innerText({ timeout: 1500 }).catch(() => '');
+      return /\d+/.test(text) ? Number(/\d+/.exec(text)[0]) : null;
+    };
+    let listed = false;
+    let said = '';
+    for (let i = 0; i < 80 && !listed; i++) {
+      await flow.sleep(1500);
+      if (i === 2) await flow.snap('after-post');
+      const notice = await page.evaluate(() => [...document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="toast" i], [class*="notice" i], [role="alert"]')]
+        .filter((el) => el.offsetParent).map((el) => el.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' | ').slice(0, 400)).catch(() => '');
+      if (notice && notice !== said) { said = notice; flow.log(`TikTok showed: ${notice}`, 'detail'); }
+      const now = await countOnPage();
+      listed = now !== null && postsBefore !== null && now > postsBefore;
+    }
+    page.off('response', onResponse);
+    for (const line of answers.slice(-6)) flow.log(`TikTok answered: ${line}`, 'detail');
 
-    return { url: await latestVideoUrl(page, account.handle) };
+    // Leaving the upload page is not proof. The post only counts once TikTok
+    // Studio lists one more post than before, or the profile shows a new video.
+    for (let i = 0; i < 6 && !listed; i++) {
+      const now = await studioPostCount(page);
+      listed = now !== null && postsBefore !== null && now > postsBefore;
+      if (!listed) await flow.sleep(8000);
+    }
+    const href = account.handle ? await newPostLink(page, profilePage(account.handle), VIDEO_LINK, before, videoId, { tries: listed ? 6 : 2 }) : null;
+    const own = acceptedId && account.handle ? `${profilePage(account.handle)}/video/${acceptedId}` : null;
+    if (!listed && !href) {
+      await flow.goto('https://www.tiktok.com/tiktokstudio/content');
+      await flow.sleep(2500);
+      // Accepted but not showing: TikTok is holding it (a review, most often).
+      // Posting again now could put the same video up twice once it is released.
+      const err = new Error(acceptedId
+        ? 'TikTok accepted the post but does not show it on the account yet. It may be under review, so do not post it again until you have looked.'
+        : `TikTok Studio does not list a new post${said ? `. TikTok showed: ${said.slice(0, 160)}` : ''}`);
+      err.url = own;
+      err.plain = !!acceptedId;
+      throw err;
+    }
+    return { url: href ? href.split('?')[0] : own };
   },
 
   async metrics(page, post) {
@@ -95,20 +152,48 @@ export default {
   },
 };
 
-async function latestVideoUrl(page, handle) {
+/**
+ * TikTok Studio walks new accounts through a tour: a grey sheet over the whole
+ * page with one tip after another. It blocks every click until it is closed.
+ */
+async function closeTour(flow) {
+  const { page } = flow;
+  const sheet = page.locator('.react-joyride__overlay').first();
+  const showing = () => sheet.isVisible().catch(() => false);
+  if (!(await showing())) {
+    await flow.sleep(1500); // it fades in a moment after the file is chosen
+    if (!(await showing())) return;
+  }
+  for (let i = 0; i < 8 && (await showing()); i++) {
+    const button = page.locator([
+      '.react-joyride__tooltip button[data-action="skip"]', '.react-joyride__tooltip button[data-action="close"]',
+      '.react-joyride__tooltip button:has-text("Skip")', '.react-joyride__tooltip button:has-text("Got it")',
+      '.react-joyride__tooltip button[data-action="primary"]', '.react-joyride__tooltip button',
+    ].join(', ')).first();
+    if (!(await button.isVisible().catch(() => false))) break;
+    await button.click({ timeout: 3000 }).catch(() => {});
+    await flow.sleep(500);
+  }
+  if (await showing()) {
+    // No button worked: take the sheet away so the page underneath can be used.
+    await page.evaluate(() => document.querySelectorAll('#react-joyride-portal, .react-joyride__overlay, .react-joyride__spotlight').forEach((el) => el.remove())).catch(() => {});
+  }
+  flow.log('Closed the TikTok Studio tour.');
+}
+
+/** The number on the "Posts" tab of TikTok Studio, or null when it cannot be read. */
+async function studioPostCount(page) {
   try {
-    if (handle) {
-      const at = handle.startsWith('@') ? handle : `@${handle}`;
-      await page.goto(`https://www.tiktok.com/${at}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      const link = page.locator('[data-e2e="user-post-item"] a[href*="/video/"]').first();
-      await link.waitFor({ timeout: 20000 });
-      return await link.getAttribute('href');
-    }
-    const link = page.locator('a[href*="/video/"]').first();
-    await link.waitFor({ timeout: 15000 });
-    const href = await link.getAttribute('href');
-    return href?.startsWith('http') ? href : `https://www.tiktok.com${href}`;
+    await page.goto('https://www.tiktok.com/tiktokstudio/content', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const tab = page.locator('text=/^Posts\\s*\\d+$/').first();
+    await tab.waitFor({ timeout: 15000 });
+    const n = /(\d+)/.exec(await tab.innerText())?.[1];
+    return n === undefined ? null : Number(n);
   } catch {
     return null;
   }
 }
+
+const VIDEO_LINK = 'a[href*="/video/"]';
+const profilePage = (handle) => `https://www.tiktok.com/${handle.startsWith('@') ? handle : `@${handle}`}`;
+const videoId = (href) => /\/video\/(\d+)/.exec(href)?.[1] || href;

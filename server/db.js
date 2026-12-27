@@ -183,6 +183,70 @@ CREATE TABLE IF NOT EXISTS sandbox_posts (
 );
 `);
 
+// --- added after the first release: created or migrated in place ---------------
+
+db.exec(`
+-- Several saved API keys per user; one is the active one. Each remembers the
+-- model it was last used with, so switching key also switches model.
+CREATE TABLE IF NOT EXISTS ai_keys (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'anthropic',
+  key_enc TEXT NOT NULL,
+  key_hint TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT 'claude-opus-5-6',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Assistant conversations. A chat belongs to exactly one project: what it
+-- makes is saved in that project and what it posts goes to that project's accounts.
+CREATE TABLE IF NOT EXISTS chats (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  system TEXT NOT NULL,                         -- fixed when the chat starts
+  status TEXT NOT NULL DEFAULT 'idle',          -- idle | running | awaiting_approval | error
+  error TEXT,
+  key_id INTEGER,
+  model TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- The conversation exactly as it is sent to the model (append-only).
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY,
+  chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,                           -- user | assistant
+  content TEXT NOT NULL,                        -- JSON array of content blocks
+  model TEXT,
+  key_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chat_id, id);
+`);
+
+function addColumn(table, column, type) {
+  const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
+addColumn('users', 'ai_key_id', 'INTEGER');     // the active row in ai_keys
+addColumn('projects', 'video_dir', 'TEXT');     // where videos made in this project are saved
+addColumn('projects', 'style', 'TEXT');         // JSON: default look for videos made here
+
+// The single key of the first release becomes the first saved key.
+for (const u of db.prepare('SELECT * FROM users WHERE ai_key_enc IS NOT NULL').all()) {
+  const { lastInsertRowid } = db.prepare(
+    'INSERT INTO ai_keys (user_id, label, key_enc, key_hint, model) VALUES (?, ?, ?, ?, ?)',
+  ).run(u.id, 'Default', u.ai_key_enc, u.ai_key_hint || '', u.ai_model);
+  db.prepare('UPDATE users SET ai_key_id = ?, ai_key_enc = NULL, ai_key_hint = NULL WHERE id = ?').run(lastInsertRowid, u.id);
+}
+
+// A chat that was mid-reply when the server stopped goes back to waiting for you.
+db.prepare(`UPDATE chats SET status = 'idle' WHERE status = 'running'`).run();
+
 // Work that was in flight when the server stopped cannot be resumed safely.
 db.prepare(`
   UPDATE posts SET status = CASE WHEN status = 'uploading' THEN 'unconfirmed' ELSE 'queued' END,

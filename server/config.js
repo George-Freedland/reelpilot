@@ -14,6 +14,8 @@ export const DIRS = {
   thumbs: path.join(DATA_DIR, 'thumbs'),
   profiles: path.join(DATA_DIR, 'profiles'),
   shots: path.join(DATA_DIR, 'shots'),
+  // Default home of videos made by the assistant (one folder per project).
+  generated: path.join(DATA_DIR, 'generated'),
 };
 
 for (const dir of [DATA_DIR, ...Object.values(DIRS)]) fs.mkdirSync(dir, { recursive: true });
@@ -36,4 +38,7 @@ export const OPTIONS = {
   chromePath: process.env.CHROME_PATH || '',
   // The built-in fake platform used by the tests and for trying the app safely.
   sandbox: flag('REELPILOT_SANDBOX', true),
+  // Tests only: path of a module whose default export answers in place of the
+  // model, so the assistant can be exercised without an API key.
+  aiStandIn: process.env.REELPILOT_AI_STANDIN || '',
 };

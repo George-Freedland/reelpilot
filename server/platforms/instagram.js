@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, clickInViewport } from './util.js';
+import { countsFromText, parseCount, clickInViewport, profileLinks, newPostLink } from './util.js';
 
 export default {
   id: 'instagram',
@@ -25,22 +25,29 @@ export default {
 
   async upload(flow, { video, text, account }) {
     const { page } = flow;
+    // What is already on the profile, so the new reel can be told apart afterwards.
+    const before = !flow.dryRun && account.handle ? await profileLinks(page, reelsPage(account.handle), REEL_LINK) : [];
     await flow.goto('https://www.instagram.com/');
     await flow.click('dismiss-notifications', 'the "Not Now" notifications prompt', [
       'div[role="dialog"] button:text-is("Not Now")', 'button:text-is("Not now")',
     ], { optional: true, timeout: 4000 });
 
+    // The sidebar button has been labelled "New post", "Create" and "Post" over time.
     await flow.click('create', 'the Create (new post) button in the sidebar', [
-      'a:has(svg[aria-label="New post"])', 'div[role="button"]:has(svg[aria-label="New post"])', 'svg[aria-label="New post"]', 'a:has-text("Create")', 'span:text-is("Create")',
+      'a:has(svg[aria-label="New post"])', 'div[role="button"]:has(svg[aria-label="New post"])',
+      'a:has(svg[aria-label="Post"])', 'div[role="button"]:has(svg[aria-label="Post"])',
+      'a:has(svg[aria-label="Create"])', 'a:has-text("Create")', 'span:text-is("Create")',
     ]);
-    // Some accounts get a small menu (Post / Live video / Ad) after Create.
-    await flow.click('create-post', 'the "Post" item in the Create menu', [
-      'a:has(svg[aria-label="Post"])', 'div[role="button"]:has(svg[aria-label="Post"])', 'span:text-is("Post")',
-    ], { optional: true, timeout: 3500 });
+    const chooser = ['div[role="dialog"] input[type="file"]', 'form[role="presentation"] input[type="file"]', 'input[type="file"][accept*="video"]'];
+    // Usually the "Create new post" dialog opens straight away. Some accounts get a
+    // small menu (Post / Live video / Ad) first; only then is there a second click.
+    if (!(await flow.find('file-ready', 'the "Create new post" dialog', chooser, { state: 'attached', optional: true, timeout: 5000 }))) {
+      await flow.click('create-post', 'the "Post" item in the Create menu', [
+        '[role="menu"] a:has(svg[aria-label="Post"])', '[role="menuitem"]:has-text("Post")', 'div[role="dialog"] a:has(svg[aria-label="Post"])', 'span:text-is("Post")',
+      ], { optional: true, timeout: 4000 });
+    }
 
-    await flow.attach('file', 'the file chooser in the "Create new post" dialog', [
-      'div[role="dialog"] input[type="file"]', 'form[role="presentation"] input[type="file"]', 'input[type="file"][accept*="video"]',
-    ], video.file_path);
+    await flow.attach('file', 'the file chooser in the "Create new post" dialog', chooser, video.file_path);
     flow.progress('Uploading the file');
 
     await flow.click('reels-notice', 'the OK button on the "shared as reels" notice', [
@@ -77,10 +84,12 @@ export default {
       'text=/Your reel has been shared|Reel shared|Your post has been shared|Post shared/i', 'img[alt="Animated checkmark"]',
     ], { timeout: uploadTimeout(video.size) + 120000 });
 
-    return { url: await latestReelUrl(page, account.handle) };
+    if (!account.handle) return { url: null };
+    const href = await newPostLink(page, reelsPage(account.handle), REEL_LINK, before, reelId);
+    return { url: href ? `https://www.instagram.com/reel/${reelId(href)}/` : null };
   },
 
-  async metrics(page, post) {
+  async metrics(page, post, account) {
     await page.goto(post.post_url, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(3000);
     const { meta, body } = await page.evaluate(() => ({
@@ -89,7 +98,16 @@ export default {
     }));
     const words = { views: 'views|plays', likes: 'likes', comments: 'comments' };
     // The description reads "1,234 likes, 56 comments - name on ...".
-    return { ...countsFromText(body, words), ...countsFromText(meta, words) };
+    const out = { ...countsFromText(body, words), ...countsFromText(meta, words) };
+    // A reel's own page has no view count; its tile on the profile's Reels tab does.
+    if (out.views === undefined && account?.handle) {
+      const tile = `a[href*="/reel/${reelId(post.post_url)}"]`;
+      await page.goto(reelsPage(account.handle), { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      const text = await page.locator(tile).first().innerText({ timeout: 12000 }).catch(() => '');
+      const views = /\d/.test(text) ? parseCount(text) : null;
+      if (views !== null) out.views = views;
+    }
+    return out;
   },
 
   feed: {
@@ -100,15 +118,6 @@ export default {
   },
 };
 
-async function latestReelUrl(page, handle) {
-  if (!handle) return null;
-  try {
-    await page.goto(`https://www.instagram.com/${handle.replace(/^@/, '')}/reels/`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const link = page.locator('a[href*="/reel/"]').first();
-    await link.waitFor({ timeout: 20000 });
-    const href = await link.getAttribute('href');
-    return href.startsWith('http') ? href : `https://www.instagram.com${href}`;
-  } catch {
-    return null;
-  }
-}
+const REEL_LINK = 'a[href*="/reel/"]';
+const reelsPage = (handle) => `https://www.instagram.com/${handle.replace(/^@/, '')}/reels/`;
+const reelId = (href) => /\/reel\/([\w-]+)/.exec(href)?.[1] || href;

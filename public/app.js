@@ -44,8 +44,10 @@ const state = {
   platforms: [],
   projects: [],
   projectId: Number(localStorage.getItem('rp.project')) || null,
-  route: 'overview',
+  route: 'home',
   data: null,
+  chatId: null,
+  chatLive: '',
   authTab: 'login',
   queueFilter: 'all',
   activeCount: 0,
@@ -104,78 +106,111 @@ const thumb = (videoId, has, cls = 'thumb') => (has
 const pid = () => state.projectId;
 
 const views = {
-  overview: {
-    title: 'Overview',
-    live: true,
-    load: async () => {
-      const [posts, accounts, analytics] = await Promise.all([
-        api('GET', `/projects/${pid()}/posts`), api('GET', `/projects/${pid()}/accounts`), api('GET', `/projects/${pid()}/analytics`),
-      ]);
-      return { posts: posts.posts, accounts: accounts.accounts, analytics };
+  home: {
+    title: 'Home',
+    live: false,
+    after: () => {
+      const log = $('#chat-log');
+      // A conversation opens at its latest message; the empty welcome stays at its top.
+      if (log && !log.querySelector('.chat-empty')) log.scrollTop = log.scrollHeight;
+      chatControls(state.data?.chat?.chat);
     },
-    render: ({ posts, accounts, analytics }) => {
-      const active = posts.filter((p) => ACTIVE.includes(p.status)).length;
-      const attention = posts.filter((p) => ATTENTION.includes(p.status)).length;
-      return h`
-        ${head('Overview', currentProject().name, h`<a class="btn" href="#/upload"><b>New upload</b></a>`)}
-        <div class="stack">
-          <div class="tiles">
-            <div class="card tile"><b>${num(analytics.totals.posts)}</b><span class="muted">Published posts</span></div>
-            <div class="card tile"><b>${num(active)}</b><span class="muted">In the queue</span></div>
-            <div class="card tile"><b>${num(attention)}</b><span class="muted">Need attention</span></div>
-            <div class="card tile"><b>${compact(analytics.totals.views)}</b><span class="muted">Views tracked</span></div>
-            <div class="card tile"><b>${compact(analytics.totals.likes)}</b><span class="muted">Likes tracked</span></div>
+    load: async () => {
+      const [side, chats, settings] = await Promise.all([loadHomeSide(), api('GET', `/projects/${pid()}/chats`), api('GET', '/settings')]);
+      let chatId = Number(localStorage.getItem(`rp.chat.${pid()}`)) || null;
+      if (!chats.chats.some((c) => c.id === chatId)) chatId = chats.chats[0]?.id || null;
+      state.chatId = chatId;
+      state.chatLive = '';
+      const chat = chatId ? await api('GET', `/chats/${chatId}`) : null;
+      return { ...side, chats: chats.chats, chat, keys: settings.keys, models: settings.knownModels, user: settings.user };
+    },
+    render: (d) => {
+      const project = currentProject();
+      const connected = d.accounts.filter((a) => a.status === 'connected');
+      const activeKey = d.keys.find((k) => k.active) || d.keys[0];
+      const keyId = d.chat?.chat.keyId || Number(localStorage.getItem('rp.chat.key')) || activeKey?.id || '';
+      const chosenKey = d.keys.find((k) => k.id === keyId) || activeKey;
+      const model = (d.chat?.chat.keyId && d.chat.chat.model) || localStorage.getItem('rp.chat.model') || chosenKey?.model || d.user.ai.model;
+      const models = d.models.some((m) => m.id === model) ? d.models : [{ id: model, name: model }, ...d.models];
+      return h`<div class="home">
+        <section class="card chat">
+          <div class="chat-head">
+            <div class="grow">
+              <h1>${project.name} assistant</h1>
+              <p class="muted small">Makes videos for ${project.name} and posts them to ${connected.length
+                ? h`its ${connected.length} connected account${connected.length === 1 ? '' : 's'}: ${[...new Set(connected.map((a) => platform(a.platform).name))].join(', ')}`
+                : h`this project's accounts. <a href="#/accounts">Connect one</a> to post.`}</p>
+            </div>
+            ${d.chats.length > 1 ? h`<select class="mini" data-change="openChat" aria-label="Earlier chats">
+              ${d.chats.map((c) => h`<option value="${c.id}" ${c.id === state.chatId ? new Raw('selected') : ''}>${c.title || 'New chat'}</option>`)}</select>` : ''}
+            ${d.chat ? h`<button data-act="newChat">New chat</button>` : ''}
           </div>
-          <div class="card">
-            <div class="row"><h2 class="grow">Accounts</h2><a href="#/accounts">Manage</a></div>
-            ${accounts.length ? h`<div class="row">${accounts.map((a) => h`<span class="chip ${a.status === 'connected' ? 'ok' : 'warn'}">${platform(a.platform).name} · ${a.label}</span>`)}</div>`
-              : h`<p class="muted">No accounts yet. <a href="#/accounts">Add your first account</a> to start posting.</p>`}
-          </div>
-          <div class="card">
-            <div class="row"><h2 class="grow">Recent posts</h2><a href="#/queue">Open queue</a></div>
-            ${posts.length ? postTable(posts.slice(0, 8), false) : h`<p class="muted">Nothing uploaded yet.</p>`}
-          </div>
-        </div>`;
+          <div class="chat-log" id="chat-log">${chatLog(d.chat)}</div>
+          ${d.keys.length ? '' : h`<div class="note">The assistant runs on your own Anthropic API key. <a href="#/settings">Add a key in Settings</a> to start.</div>`}
+          <form class="chat-form" data-submit="sendChat">
+            <textarea name="text" rows="2" placeholder="Describe a video to make for ${project.name}, or ask to post one" aria-label="Message" required></textarea>
+            <div class="row">
+              ${d.keys.length ? h`<select class="mini" name="keyId" data-change="chatKey" aria-label="API key">
+                ${d.keys.map((k) => h`<option value="${k.id}" data-model="${k.model}" ${k.id === chosenKey?.id ? new Raw('selected') : ''}>${k.label}</option>`)}</select>` : ''}
+              <select class="mini" name="model" data-change="chatModel" aria-label="Model">
+                ${models.map((m) => h`<option value="${m.id}" ${m.id === model ? new Raw('selected') : ''}>${m.name}</option>`)}</select>
+              <span class="grow"></span>
+              <span class="muted small" id="chat-status"></span>
+              <button type="button" id="chat-stop" data-act="stopChat" hidden>Stop</button>
+              <button class="primary" id="chat-send">Send</button>
+            </div>
+          </form>
+        </section>
+        <aside class="stack" id="home-side">${homeSide(d)}</aside>
+      </div>`;
     },
   },
 
   accounts: {
     title: 'Accounts',
     live: true,
-    load: async () => (await api('GET', `/projects/${pid()}/accounts`)).accounts,
-    render: (accounts) => h`
-      ${head('Accounts', 'Each account gets its own Chrome profile. You sign in once in that window; ReelPilot never sees or stores your passwords.')}
+    needsProject: false,
+    load: async () => {
+      await loadProjects();
+      const lists = await Promise.all(state.projects.map((p) => api('GET', `/projects/${p.id}/accounts`)));
+      return state.projects.map((p, i) => ({ ...p, accountList: lists[i].accounts }));
+    },
+    render: (projects) => h`
+      ${head('Projects and accounts', 'Every project has its own social accounts. They all stay signed in at the same time, each in its own browser profile, so one project never posts to another\'s accounts. You sign in once in the window that opens; ReelPilot never sees or stores your passwords.')}
       <div class="stack">
-        ${accounts.length ? h`<div class="card table-wrap"><table class="table">
-          <tr><th>Platform</th><th>Account</th><th>Status</th><th></th></tr>
-          ${accounts.map((a) => h`<tr>
-            <td>${plat(a.platform)}</td>
-            <td><b>${a.label}</b>${a.handle ? h` <span class="muted">${a.handle}</span>` : ''}
+        ${projects.map((p) => h`<section class="card stack">
+          <div class="row">
+            <h2 class="grow" style="margin:0">${p.name}
+              <span class="muted small" style="font-weight:400">${p.accountList.filter((a) => a.status === 'connected').length} of ${p.accountList.length} connected</span></h2>
+            ${p.id === state.projectId ? h`<span class="chip ok">Current project</span>` : h`<button data-act="openProject" data-id="${p.id}">Switch to it</button>`}
+            <button data-act="renameProject" data-id="${p.id}">Settings</button>
+            <button class="danger" data-act="deleteProject" data-id="${p.id}" data-name="${p.name}">Delete</button>
+          </div>
+          <p class="muted small" style="margin:0">Videos made for ${p.name} are saved in <code>${p.videoFolder}</code></p>
+          ${p.accountList.length ? h`<div class="table-wrap" style="padding:0"><table class="table">
+          <tr><th>Account</th><th>Status</th><th></th></tr>
+          ${p.accountList.map((a) => h`<tr>
+            <td>${plat(a.platform)}<div class="muted small">${a.label}${a.handle ? ` · ${a.handle}` : ''}</div>
               ${a.start_url ? h`<div class="muted small truncate" style="max-width:320px">Starts at ${a.start_url}</div>` : ''}</td>
             <td>${a.connecting ? h`<span class="chip live">Waiting for you to sign in</span>`
               : a.status === 'connected' ? h`<span class="chip ok">Connected</span>`
               : a.status === 'needs_login' ? h`<span class="chip warn">Signed out</span>` : h`<span class="chip">Not connected</span>`}
-              ${a.last_checked_at && !a.connecting ? h`<div class="muted small">checked ${ago(a.last_checked_at)}</div>` : ''}</td>
-            <td><div class="row" style="justify-content:flex-end;flex-wrap:nowrap">
+              ${a.last_checked_at && !a.connecting ? h`<div class="muted small nowrap">checked ${ago(a.last_checked_at)}</div>` : ''}</td>
+            <td><div class="row acts">
               ${a.connecting ? h`<button data-act="cancelConnect" data-id="${a.id}">Close window</button>`
-                : h`<button class="${a.status === 'connected' ? '' : 'primary'}" data-act="connect" data-id="${a.id}">${a.status === 'connected' ? 'Open browser' : 'Connect'}</button>
+                : h`${a.status === 'connected' ? '' : h`<button class="primary" data-act="connect" data-id="${a.id}">Connect</button>`}
                     <button data-act="checkAccount" data-id="${a.id}">Check</button>`}
               <button data-act="editAccount" data-id="${a.id}">Edit</button>
               <button class="danger" data-act="removeAccount" data-id="${a.id}" data-label="${a.label}">Remove</button>
             </div></td></tr>`)}
-        </table></div>` : h`<div class="card empty">No accounts in this project yet. Add one below, then press Connect to sign in.</div>`}
-        <form class="card fields" data-submit="addAccount">
-          <h2>Add an account</h2>
-          <div class="fields two">
-            <label>Platform<select name="platform" required>${state.platforms.map((p) => h`<option value="${p.id}">${p.name}</option>`)}</select></label>
-            <label>Name <span class="hint">how it shows in ReelPilot</span><input name="label" placeholder="SeedHub main" maxlength="80"></label>
-          </div>
-          <div class="fields two">
-            <label>Handle <span class="hint">optional, filled in after sign-in when possible</span><input name="handle" placeholder="@yourhandle" maxlength="80"></label>
-            <label>Start page <span class="hint">optional, e.g. a LinkedIn company page's post address</span><input name="startUrl" placeholder="https://" maxlength="500"></label>
-          </div>
-          <div><button class="primary">Add account</button></div>
-        </form>
+          </table></div>` : h`<p class="muted" style="margin:0">No accounts in this project yet. Add the first one below, then press Connect to sign in.</p>`}
+          <form class="row" data-submit="addAccount" data-project="${p.id}" data-name="${p.name}">
+            <select name="platform" style="width:150px" aria-label="Platform">${state.platforms.map((x) => h`<option value="${x.id}">${x.name}</option>`)}</select>
+            <input class="grow" style="width:auto" name="label" placeholder="Name (optional), e.g. ${p.name} main" maxlength="80" aria-label="Account name">
+            <button>Add account to ${p.name}</button>
+          </form>
+        </section>`)}
+        ${newProjectCard()}
       </div>`,
   },
 
@@ -189,11 +224,11 @@ const views = {
         <div class="card fields">
           <div class="row">
             <label class="btn" style="font-weight:600">Add videos<input type="file" accept="video/*,.mp4,.mov,.m4v,.webm" multiple hidden data-change="uploadVideos"></label>
-            <span class="muted">or import a folder on this machine without copying it:</span>
+            <span class="muted">or import a folder or one video file on this machine without copying it:</span>
           </div>
           <form class="row" data-submit="importFolder">
-            <input class="grow" style="width:auto" name="dir" placeholder="~/Code/seedhub/marketing/shorts" required>
-            <button>Import folder</button>
+            <input class="grow" style="width:auto" name="dir" placeholder="~/Code/seedhub/marketing/shorts or ~/Videos/clip.mp4" required>
+            <button>Import</button>
           </form>
           <p class="muted small" style="margin:0">Importing also reads captions from a Markdown sheet in that folder (<code>**Title:**</code>, <code>**Description:**</code>, <code>**Hashtags:**</code> under a heading naming each file), or from <code>clip.json</code> / <code>clip.txt</code> next to <code>clip.mp4</code>.</p>
         </div>
@@ -212,6 +247,7 @@ const views = {
   upload: {
     title: 'Upload',
     live: false,
+    after: () => { const form = $('form[data-submit=startBatch]'); if (form) changes.composeSummary(null, form); },
     load: async () => {
       const [videos, accounts] = await Promise.all([api('GET', `/projects/${pid()}/videos`), api('GET', `/projects/${pid()}/accounts`)]);
       return { videos: videos.videos, accounts: accounts.accounts };
@@ -220,11 +256,11 @@ const views = {
       if (!videos.length || !accounts.length) {
         return h`${head('Upload')}<div class="card empty">
           ${!accounts.length ? h`<p>First <a href="#/accounts">add and connect an account</a>.</p>` : ''}
-          ${!videos.length ? h`<p>Then <a href="#/library">add videos to the library</a>.</p>` : ''}</div>`;
+          ${!videos.length ? h`<p>${accounts.length ? `${currentProject().name} has no videos yet.` : 'Then'} <a href="#/library">${accounts.length ? 'Add videos to its library' : 'add videos to the library'}</a>${accounts.length ? ' to start an upload.' : '.'}</p>` : ''}</div>`;
       }
       const withFeed = accounts.some((a) => platform(a.platform).feed);
       return h`
-        ${head('Upload', 'Pick videos and accounts. Every video goes to every account you tick.')}
+        ${head('Upload', `Posting from ${currentProject().name}. Every video you tick goes to every account left ticked.`)}
         <form class="stack" data-submit="startBatch" data-change="composeSummary">
           <div class="card">
             <div class="row"><h2 class="grow">1. Videos</h2><button type="button" class="link" data-act="tickAll" data-name="videoIds">Select all</button></div>
@@ -235,9 +271,9 @@ const views = {
               <span class="muted small">${duration(v.duration)}${v.published ? ` · posted ${v.published}×` : ''}</span></div></label>`)}</div>
           </div>
           <div class="card">
-            <div class="row"><h2 class="grow">2. Accounts</h2><button type="button" class="link" data-act="tickAll" data-name="accountIds">Select all connected</button></div>
+            <div class="row"><h2 class="grow">2. ${currentProject().name} accounts <span class="muted small" style="font-weight:400">all connected accounts are ticked; untick any to skip</span></h2><button type="button" class="link" data-act="tickAll" data-name="accountIds">All / none</button></div>
             <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr))">${accounts.map((a) => h`<label class="pick">
-              <input type="checkbox" name="accountIds" value="${a.id}" ${a.status === 'connected' ? '' : new Raw('disabled')}>
+              <input type="checkbox" name="accountIds" value="${a.id}" ${new Raw(a.status === 'connected' ? 'checked' : 'disabled')}>
               <span class="grow">${plat(a.platform)}<br><span class="muted small">${a.label}${a.status === 'connected' ? '' : ' · connect it first'}</span></span></label>`)}</div>
           </div>
           <div class="card fields">
@@ -351,30 +387,46 @@ const views = {
       const [settings, models] = await Promise.all([api('GET', '/settings'), api('GET', '/settings/models')]);
       return { ...settings, models };
     },
-    render: ({ user, usage, tokens, models, learnedSelectors }) => {
-      const list = models.models.some((m) => m.id === user.ai.model) ? models.models : [{ id: user.ai.model, name: user.ai.model }, ...models.models];
+    render: ({ user, keys, usage, tokens, models, learnedSelectors }) => {
+      const options = (chosen) => (models.models.some((m) => m.id === chosen) ? models.models : [{ id: chosen, name: chosen }, ...models.models])
+        .map((m) => h`<option value="${m.id}" ${m.id === chosen ? new Raw('selected') : ''}>${m.name}${m.input != null ? ` · $${m.input} in / $${m.output} out per 1M tokens` : ''}</option>`);
       return h`
         ${head('Settings')}
         <div class="stack">
+          <div class="card fields">
+            <h2>API keys</h2>
+            <p class="muted">The assistant on Home and AI assist run on your own Anthropic API key, on the model you choose. Save as many keys as you like, each with its own model, for example a careful one and a cheap one. The key marked "In use" is the default; on Home you can pick the key and model for each message. Keys are stored encrypted on this machine.</p>
+            ${keys.length ? h`<div class="table-wrap" style="padding:0"><table class="table">
+              <tr><th>Key</th><th>Model</th><th></th></tr>
+              ${keys.map((k) => h`<tr>
+                <td class="nowrap"><b>${k.label}</b><div><code>${k.hint}</code></div></td>
+                <td><select data-change="keyModel" data-id="${k.id}" aria-label="Model for ${k.label}" style="min-width:150px">${options(k.model)}</select></td>
+                <td><div class="row acts">
+                  ${k.active ? h`<span class="chip ok">In use</span>` : h`<button data-act="useKey" data-id="${k.id}">Use this key</button>`}
+                  <button class="danger" data-act="removeKey" data-id="${k.id}" data-label="${k.label}">Remove</button>
+                </div></td></tr>`)}
+            </table></div>` : h`<div class="note">No key saved yet. Paste one below to turn on the assistant.</div>`}
+            <form class="fields" data-submit="addKey">
+              <div class="fields three">
+                <label>Name<input name="label" placeholder="e.g. Work, cheap drafts" maxlength="40"></label>
+                <label>Anthropic API key<input type="password" name="apiKey" autocomplete="off" placeholder="sk-ant-..." required></label>
+                <label>Model ${models.live ? '' : h`<span class="hint">built-in list</span>`}<select name="model">${options(user.ai.model)}</select></label>
+              </div>
+              <div><button class="primary">Add key</button></div>
+            </form>
+          </div>
           <form class="card fields" data-submit="saveAi">
-            <h2>AI assist</h2>
-            <p class="muted">Uploads run on scripted steps and use no tokens. With AI assist on, a model is asked only when a platform changed its page and a step cannot be found (the fix is then remembered), when you press "Adapt with AI" on a video, or when a post's numbers cannot be read. It runs on your own Anthropic API key and the model you pick.</p>
+            <h2>AI assist during uploads</h2>
+            <p class="muted">Uploads run on scripted steps and use no tokens. With AI assist on, the key in use is asked only when a platform changed its page and a step cannot be found (the fix is then remembered), when you press "Adapt with AI" on a video, or when a post's numbers cannot be read.</p>
             <label class="check"><input type="checkbox" name="enabled" ${user.ai.enabled ? new Raw('checked') : ''}> Turn on AI assist</label>
-            <div class="fields two">
-              <label>Anthropic API key ${user.ai.hasKey ? h`<span class="hint">saved: ${user.ai.keyHint}</span>` : h`<span class="hint">stored encrypted on this machine</span>`}
-                <input type="password" name="apiKey" autocomplete="off" placeholder="${user.ai.hasKey ? 'Leave empty to keep the saved key' : 'sk-ant-...'}"></label>
-              <label>Model ${models.live ? '' : h`<span class="hint">showing the built-in list</span>`}
-                <select name="model">${list.map((m) => h`<option value="${m.id}" ${m.id === user.ai.model ? new Raw('selected') : ''}>${m.name}${m.input != null ? ` · $${m.input} in / $${m.output} out per 1M tokens` : ''}</option>`)}</select></label>
-            </div>
             <div class="row"><button class="primary">Save</button>
-              ${user.ai.hasKey ? h`<button type="button" class="danger" data-act="removeKey">Remove saved key</button>` : ''}
               <span class="muted small">${learnedSelectors} remembered page fix${learnedSelectors === 1 ? '' : 'es'}</span></div>
           </form>
           <div class="card table-wrap">
             <h2>Token usage</h2>
             ${usage.calls ? h`<table class="table">
               <tr><th>Used for</th><th>Model</th><th class="num">Calls</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Est. cost</th></tr>
-              ${usage.rows.map((r) => h`<tr><td>${{ selector: 'Finding a page element', captions: 'Adapting captions', metrics: 'Reading analytics' }[r.purpose] || r.purpose}</td>
+              ${usage.rows.map((r) => h`<tr><td>${{ selector: 'Finding a page element', captions: 'Adapting captions', metrics: 'Reading analytics', chat: 'Assistant' }[r.purpose] || r.purpose}</td>
                 <td>${r.model}</td><td class="num">${num(r.calls)}</td><td class="num">${num(r.input_tokens)}</td><td class="num">${num(r.output_tokens)}</td>
                 <td class="num">${r.cost == null ? '–' : `$${r.cost.toFixed(4)}`}</td></tr>`)}
             </table>` : h`<p class="muted">No AI calls yet.</p>`}
@@ -469,39 +521,164 @@ function renderAuth() {
   </div></div>`.s;
 }
 
+const NAV = [['home', 'Home'], ['library', 'Videos'], ['upload', 'Upload'], ['queue', 'Queue'], ['analytics', 'Analytics'], ['warmup', 'Warm-up'], ['accounts', 'Accounts']];
+
 function renderShell(body) {
-  const nav = [['overview', 'Overview'], ['upload', 'Upload'], ['queue', 'Queue'], ['library', 'Library'], ['accounts', 'Accounts'], ['analytics', 'Analytics'], ['warmup', 'Warm-up']];
   app.innerHTML = h`<div class="shell">
-    <aside class="side">
-      <div class="brand"><i>▶</i>ReelPilot</div>
-      <div class="fields">
-        <select data-change="switchProject" aria-label="Project">
-          ${state.projects.map((p) => h`<option value="${p.id}" ${p.id === state.projectId ? new Raw('selected') : ''}>${p.name}</option>`)}
-          <option value="new">+ New project…</option>
-        </select>
-      </div>
-      <nav class="nav">${nav.map(([key, label]) => h`<a href="#/${key}" class="${state.route === key ? 'on' : ''}">${label}${key === 'queue' && state.activeCount ? h`<span class="count">${state.activeCount}</span>` : ''}</a>`)}</nav>
-      <div class="side-foot">
-        <span class="muted small truncate">${state.user.name}</span>
-        <div class="nav"><a href="#/settings" class="${state.route === 'settings' ? 'on' : ''}">Settings</a></div>
-        <button data-act="logout">Sign out</button>
-      </div>
-    </aside>
+    <header class="top"><div class="top-in">
+      <a class="brand" href="#/home"><i>▶</i><span>ReelPilot</span></a>
+      <select class="project" data-change="switchProject" aria-label="Project" title="The project you are working in">
+        ${state.projects.map((p) => h`<option value="${p.id}" ${p.id === state.projectId ? new Raw('selected') : ''}>${p.name}</option>`)}
+        <option value="new">+ New project…</option>
+      </select>
+      <nav class="nav" aria-label="Main">${NAV.map(([key, label]) => h`<a href="#/${key}" class="${state.route === key ? 'on' : ''}">${label}${key === 'queue' && state.activeCount ? h`<span class="count">${state.activeCount}</span>` : ''}</a>`)}</nav>
+      <details class="menu">
+        <summary aria-label="Your account" title="${state.user.name}">${(state.user.name || '?').trim().charAt(0).toUpperCase()}</summary>
+        <div class="pop">
+          <div class="who"><b class="truncate">${state.user.name}</b><span class="muted small truncate">${state.user.email}</span></div>
+          <a href="#/settings">Settings and API keys</a>
+          <button data-act="logout">Sign out</button>
+        </div>
+      </details>
+    </div></header>
     <main class="main" id="main">${body}</main>
   </div>`.s;
+}
+
+// --- home: assistant and project snapshot ---------------------------------------------
+
+async function loadHomeSide() {
+  const [posts, accounts, analytics] = await Promise.all([
+    api('GET', `/projects/${pid()}/posts`), api('GET', `/projects/${pid()}/accounts`), api('GET', `/projects/${pid()}/analytics`),
+  ]);
+  return { posts: posts.posts, accounts: accounts.accounts, analytics };
+}
+
+function homeSide({ posts, accounts, analytics }) {
+  const active = posts.filter((p) => ACTIVE.includes(p.status)).length;
+  const attention = posts.filter((p) => ATTENTION.includes(p.status)).length;
+  return h`
+    <div class="tiles two">
+      <div class="card tile"><b>${num(analytics.totals.posts)}</b><span class="muted">Published</span></div>
+      <div class="card tile"><b>${compact(analytics.totals.views)}</b><span class="muted">Views</span></div>
+      <div class="card tile"><b>${num(active)}</b><span class="muted">In the queue</span></div>
+      <div class="card tile"><b>${num(attention)}</b><span class="muted">Need attention</span></div>
+    </div>
+    <div class="card">
+      <div class="row"><h2 class="grow">${currentProject().name} accounts</h2><a href="#/accounts">Manage</a></div>
+      ${accounts.length ? h`<div class="row" style="gap:6px">${accounts.map((a) => h`<span class="chip ${a.status === 'connected' ? 'ok' : 'warn'}" title="${a.label}${a.handle ? ` ${a.handle}` : ''}${a.status === 'connected' ? '' : ' (not connected)'}">${platform(a.platform).name}</span>`)}</div>`
+        : h`<p class="muted" style="margin:0">None yet. <a href="#/accounts">Add an account</a> to start posting.</p>`}
+    </div>
+    <div class="card">
+      <div class="row"><h2 class="grow">Recent posts</h2><a href="#/queue">Queue</a></div>
+      ${posts.length ? h`<div class="mini-list">${posts.slice(0, 6).map((p) => h`<button class="mini-row" data-act="postDetail" data-id="${p.id}">
+          ${thumb(p.video_id, p.has_thumb)}
+          <span class="grow"><b class="truncate">${p.video_title || p.original_name}</b><span class="muted small">${platform(p.platform).name} · ${ago(p.finished_at || p.started_at || p.created_at)}</span></span>
+          ${statusChip(p)}</button>`)}</div>`
+        : h`<p class="muted" style="margin:0">Nothing uploaded yet.</p>`}
+    </div>`;
+}
+
+const SUGGESTIONS = [
+  'Make a 20-second video introducing this project',
+  'Post my newest video to every account as a dry run',
+  'How are my published posts doing?',
+];
+
+function chatLog(data) {
+  if (!data || !data.items.length) {
+    return h`<div class="chat-empty">
+      <b>What should we make for ${currentProject().name}?</b>
+      <span class="muted">Describe a video and it is rendered, saved to this project's folder and added to its videos. Then ask to post it: uploads go to ${currentProject().name}'s accounts and wait for your approval.</span>
+      <div class="row" style="justify-content:center">${SUGGESTIONS.map((t) => h`<button class="chip-btn" data-act="suggest" data-text="${t}">${t}</button>`)}</div>
+    </div>`;
+  }
+  const { chat, items } = data;
+  return h`${items.map(chatItem)}
+    ${chat.status === 'running' ? h`<div class="msg bot live" id="chat-live">${state.chatLive ? richText(state.chatLive) : new Raw('<span class="typing"><i></i><i></i><i></i></span>')}</div>` : ''}
+    ${chat.status === 'error' ? h`<div class="note warn">${chat.error || 'Something went wrong.'} Send another message to carry on.</div>` : ''}`;
+}
+
+function chatItem(item) {
+  if (item.kind === 'user') return h`<div class="msg user">${item.text}</div>`;
+  if (item.kind === 'assistant') return h`<div class="msg bot">${richText(item.text)}</div>`;
+  if (item.state === 'approval') {
+    const a = item.approval;
+    return h`<div class="tool approval">
+      <b>${a.title}</b>
+      ${a.lines.map((l) => h`<span>${l}</span>`)}
+      ${a.warning ? h`<span class="warn-text">${a.warning}</span>` : ''}
+      <div class="row"><button class="primary" data-act="approveChat" data-approve="1">${a.approveLabel}</button><button data-act="approveChat" data-approve="">Decline</button></div>
+    </div>`;
+  }
+  const mark = { running: h`<span class="spin"></span>`, done: '✓', error: '!', stopped: '–', waiting: '…' }[item.state] || '';
+  const r = item.result || {};
+  return h`<div class="tool ${item.state}" data-tool="${item.id}">
+    <div class="row" style="flex-wrap:nowrap"><span class="mark">${mark}</span><b>${item.label}</b><span class="muted small truncate grow">${item.detail}</span></div>
+    ${item.state === 'running' && item.name === 'create_video' ? h`<div class="track"><div class="bar" style="width:${Math.round((item.progress || 0) * 100)}%"></div></div>` : ''}
+    ${item.state === 'error' ? h`<span class="muted small">${item.error}</span>` : ''}
+    ${item.video ? h`<div class="made">
+        ${thumb(item.video.id, item.video.hasThumb)}
+        <span class="grow"><b class="truncate">${item.video.title}</b><span class="muted small truncate" title="${r.file || ''}">${duration(item.video.duration)} · saved to ${r.file || 'the project folder'}</span></span>
+        <button data-act="previewVideo" data-id="${item.video.id}" data-title="${item.video.title}">Watch</button>
+        <button data-act="editVideo" data-id="${item.video.id}">Edit text</button></div>` : ''}
+    ${item.name === 'start_upload' && item.state === 'done' ? h`<span class="muted small">${r.queuedPosts} post${r.queuedPosts === 1 ? '' : 's'} ${r.dryRun ? 'queued as a dry run' : 'queued'}: ${(r.accounts || []).join(', ')}. <a href="#/queue">Watch the queue</a></span>` : ''}
+    ${item.name === 'start_warmup' && item.state === 'done' ? h`<span class="muted small">${(r.started || []).join(', ')}. <a href="#/warmup">See sessions</a></span>` : ''}
+  </div>`;
+}
+
+// Plain text from the model, with **bold** kept.
+const richText = (text) => new Raw(escapeHtml(text).replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>'));
+
+function chatControls(chat) {
+  const busy = chat?.status === 'running';
+  const waiting = chat?.status === 'awaiting_approval';
+  const status = $('#chat-status');
+  if (!status) return;
+  status.textContent = busy ? 'Working…' : waiting ? 'Waiting for your approval above' : '';
+  $('#chat-stop').hidden = !(busy || waiting);
+  $('#chat-send').disabled = busy || waiting;
+}
+
+let chatTimer = null;
+function refreshChat() {
+  clearTimeout(chatTimer);
+  chatTimer = setTimeout(async () => {
+    if (state.route !== 'home' || !state.chatId) return;
+    const id = state.chatId;
+    const data = await api('GET', `/chats/${id}`).catch(() => null);
+    const log = $('#chat-log');
+    if (!data || !log || state.route !== 'home' || state.chatId !== id) return;
+    const before = state.data?.chat?.items.filter((i) => i.kind === 'assistant').length || 0;
+    if (state.data) state.data.chat = data;
+    const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+    // Streamed text is replaced by the saved message once it arrives.
+    if (data.items.filter((i) => i.kind === 'assistant').length > before || data.chat.status !== 'running') state.chatLive = '';
+    log.innerHTML = chatLog(data).s;
+    if (stick) log.scrollTop = log.scrollHeight;
+    chatControls(data.chat);
+  }, 120);
+}
+
+async function refreshHomeSide() {
+  const side = await loadHomeSide().catch(() => null);
+  const el = $('#home-side');
+  if (!side || !el || state.route !== 'home') return;
+  Object.assign(state.data || {}, side);
+  el.innerHTML = homeSide(side).s;
 }
 
 const newProjectCard = () => h`<div class="card stack" style="max-width:460px">
   <h2>Create a project</h2>
   <p class="muted">A project groups one brand's accounts and videos, for example "SeedHub" or "Moonshine Valley".</p>
-  <form class="fields" data-submit="createProject"><label>Project name<input name="name" required maxlength="60" autofocus></label><div><button class="primary">Create project</button></div></form>
+  <form class="fields" data-submit="createProject"><label>Project name<input name="name" required maxlength="60"></label><div><button class="primary">Create project</button></div></form>
 </div>`;
 
 let renderSeq = 0;
 async function render() {
   if (!state.user) return renderAuth();
   const seq = ++renderSeq;
-  const view = views[state.route] || views.overview;
+  const view = views[state.route] || views.home;
   if (view.needsProject !== false && !currentProject()) {
     renderShell(h`${head('Welcome to ReelPilot')}${newProjectCard()}`);
     return;
@@ -513,6 +690,7 @@ async function render() {
     state.data = data;
     const scroll = window.scrollY;
     renderShell(view.render(data));
+    view.after?.();
     window.scrollTo(0, scroll);
     document.title = `${view.title} · ReelPilot`;
   } catch (err) {
@@ -534,7 +712,7 @@ async function refreshActiveCount() {
 
 function readRoute() {
   const key = location.hash.replace(/^#\//, '');
-  state.route = views[key] ? key : 'overview';
+  state.route = views[key] ? key : 'home';
 }
 
 let events = null;
@@ -546,9 +724,30 @@ function connectEvents() {
     clearTimeout(liveTimer);
     liveTimer = setTimeout(async () => {
       await refreshActiveCount();
-      if ((views[state.route] || {}).live && !dialog.open) render();
+      const typing = document.activeElement?.closest?.('#main') && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+      if (state.route === 'home') refreshHomeSide();
+      if ((views[state.route] || {}).live && !dialog.open && !typing) render();
       else if (dialog.open && dialog.dataset.postId) actions.postDetail({ id: dialog.dataset.postId });
     }, 350);
+  });
+  // The assistant: saved steps reload the conversation, streamed words are appended as they come.
+  events.addEventListener('chat', (e) => {
+    const p = JSON.parse(e.data);
+    if (state.route !== 'home' || p.chatId !== state.chatId) return;
+    const bar = p.toolId && p.progress > 0 ? $(`[data-tool="${p.toolId}"] .track .bar`) : null;
+    if (bar) bar.style.width = `${Math.round(p.progress * 100)}%`;
+    else refreshChat();
+  });
+  events.addEventListener('chat-delta', (e) => {
+    const p = JSON.parse(e.data);
+    if (state.route !== 'home' || p.chatId !== state.chatId) return;
+    state.chatLive += p.text;
+    const live = $('#chat-live');
+    const log = $('#chat-log');
+    if (!live) return refreshChat();
+    const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+    live.innerHTML = richText(state.chatLive).s;
+    if (stick) log.scrollTop = log.scrollHeight;
   });
 }
 
@@ -628,7 +827,7 @@ function postDialog({ post, logs, metrics }) {
     <div><h3>Text used</h3>${post.title ? h`<div class="pre" style="margin-bottom:6px"><b>${post.title}</b></div>` : ''}<div class="pre">${post.caption || '(none)'}</div></div>
     <div><h3>Steps${post.ai_calls ? ` · ${post.ai_calls} AI assist call${post.ai_calls === 1 ? '' : 's'}` : ''}</h3>
       <div class="log">${logs.length ? logs.map((l) => h`<div class="${l.level}">${parseTime(l.at).toLocaleTimeString()}  ${l.message}</div>`) : 'Not started yet.'}</div></div>
-    ${post.has_shot ? h`<div><h3>Where it stopped</h3><img class="shot" src="/api/posts/${post.id}/shot?t=${Date.now()}" alt="Screenshot of the browser when the upload stopped"></div>` : ''}
+    ${post.has_shot ? h`<div><h3>${post.status === 'dry_run_ok' ? 'What would have been posted' : 'Where it stopped'}</h3><img class="shot" src="/api/posts/${post.id}/shot?t=${Date.now()}" alt="${post.status === 'dry_run_ok' ? 'Screenshot of the page just before the final post button' : 'Screenshot of the browser when the upload stopped'}"></div>` : ''}
     <div class="row">${postActions(post).s.includes('postDetail') ? '' : postActions(post)}
       ${ACTIVE.includes(post.status) ? '' : h`<button class="danger right" data-act="removePost" data-id="${post.id}">Remove from list</button>`}</div>`, String(post.id));
 }
@@ -654,7 +853,41 @@ const actions = {
     changes.composeSummary(null, el.closest('form'));
   },
 
+  // projects
+  async openProject({ id }) {
+    state.projectId = Number(id);
+    localStorage.setItem('rp.project', id);
+    await refreshActiveCount();
+    render();
+  },
+  renameProject({ id }) {
+    const p = state.projects.find((x) => x.id === Number(id));
+    openDialog(h`<h2 style="margin:0">Project settings</h2>
+      <form class="fields" data-submit="saveProject" data-id="${id}">
+        <label>Project name<input name="name" value="${p.name}" maxlength="60" required></label>
+        <label>Video folder <span class="hint">where videos made for this project are saved; leave empty for the default</span>
+          <input name="videoDir" value="${p.video_dir || ''}" placeholder="${p.videoFolder}" maxlength="1000"></label>
+        <p class="muted small" style="margin:0">Pictures and music you put in this folder can be used in videos the assistant makes.</p>
+        <div class="row"><button class="primary">Save</button><button type="button" data-act="closeDialog">Cancel</button></div>
+      </form>`);
+  },
+  async deleteProject({ id, name }) {
+    if (!confirm(`Delete the project "${name}"? Its accounts' saved sign-ins, its video list and its post history in ReelPilot are deleted. Nothing is deleted on any platform, and video files imported from folders stay where they are.`)) return;
+    await api('DELETE', `/projects/${id}`);
+    if (state.projectId === Number(id)) state.projectId = null;
+    await loadProjects();
+    await refreshActiveCount();
+    render();
+  },
+
   // accounts
+  async reconnect({ id, label }) {
+    if (!confirm(`Forget the saved sign-in for "${label}" and sign in again? Only ReelPilot's saved browser for this one account is cleared. Nothing changes on the platform or in your other accounts.`)) return;
+    await api('POST', `/accounts/${id}/reconnect`);
+    if (dialog.open) dialog.close();
+    toast('A fresh Chrome window is opening. Sign in with the right account; it closes by itself when you are in.');
+    render();
+  },
   async connect({ id }) {
     await api('POST', `/accounts/${id}/connect`);
     toast('A Chrome window is opening. Sign in there; it closes by itself when you are in.');
@@ -668,14 +901,15 @@ const actions = {
     render();
   },
   editAccount({ id }) {
-    const a = state.data.find((x) => x.id === Number(id));
+    const a = state.data.flatMap((p) => p.accountList).find((x) => x.id === Number(id));
     openDialog(h`<h2 style="margin:0">Edit ${platform(a.platform).name} account</h2>
       <form class="fields" data-submit="saveAccount" data-id="${a.id}">
         <label>Name<input name="label" value="${a.label}" maxlength="80" required></label>
         <label>Handle <span class="hint">used to find your newest post after uploading</span><input name="handle" value="${a.handle || ''}" maxlength="80"></label>
         <label>Start page <span class="hint">optional https:// address to compose from</span><input name="startUrl" value="${a.start_url || ''}" maxlength="500"></label>
         <div class="row"><button class="primary">Save</button><button type="button" data-act="closeDialog">Cancel</button></div>
-      </form>`);
+      </form>
+      ${a.status === 'connected' ? h`<p class="muted small" style="margin:0">Signed in to ${platform(a.platform).name} with the wrong login? <button class="link" data-act="reconnect" data-id="${a.id}" data-label="${a.label}">Sign in again</button> clears the saved sign-in for this one account only.</p>` : ''}`);
   },
   async removeAccount({ id, label }) {
     if (!confirm(`Remove "${label}"? Its saved sign-in and its posts' history in ReelPilot are deleted. Nothing is deleted on the platform.`)) return;
@@ -685,7 +919,8 @@ const actions = {
 
   // library
   async editVideo({ id }) {
-    const video = state.data.find((v) => v.id === Number(id)) || (await api('GET', `/projects/${pid()}/videos`)).videos.find((v) => v.id === Number(id));
+    const video = (Array.isArray(state.data) ? state.data : []).find((v) => v.id === Number(id))
+      || (await api('GET', `/projects/${pid()}/videos`)).videos.find((v) => v.id === Number(id));
     const { texts } = await api('GET', `/videos/${id}/texts`);
     videoDialog(video, texts);
   },
@@ -740,10 +975,45 @@ const actions = {
 
   // warm-up and settings
   async cancelWarmup({ id }) { await api('POST', `/warmups/${id}/cancel`); },
-  async removeKey() {
-    if (!confirm('Remove the saved API key?')) return;
-    state.user = (await api('PUT', '/settings/ai', { apiKey: null, enabled: false })).user;
+  async removeKey({ id, label }) {
+    if (!confirm(`Remove the saved key "${label}"?`)) return;
+    state.user = (await api('DELETE', `/settings/keys/${id}`)).user;
     render();
+  },
+  async useKey({ id }) {
+    state.user = (await api('PATCH', `/settings/keys/${id}`, { active: true })).user;
+    localStorage.removeItem('rp.chat.key');
+    localStorage.removeItem('rp.chat.model');
+    toast('This key is now the one in use.');
+    render();
+  },
+
+  // assistant
+  previewVideo({ id, title }) {
+    openDialog(h`<div class="row"><h2 class="grow truncate" style="margin:0">${title}</h2><button data-act="closeDialog">Close</button></div>
+      <video class="player" src="/api/videos/${id}/file" controls autoplay playsinline></video>`);
+  },
+  suggest({ text }) {
+    const box = $('.chat-form textarea');
+    box.value = text;
+    box.focus();
+  },
+  newChat() {
+    state.chatId = null;
+    state.chatLive = '';
+    localStorage.removeItem(`rp.chat.${pid()}`);
+    if (state.data) state.data.chat = null;
+    $('#chat-log').innerHTML = chatLog(null).s;
+    chatControls(null);
+    $('.chat-form textarea').focus();
+  },
+  async stopChat() {
+    if (state.chatId) await api('POST', `/chats/${state.chatId}/stop`);
+    refreshChat();
+  },
+  async approveChat({ approve }, el) {
+    el.closest('.row').querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    await api('POST', `/chats/${state.chatId}/approval`, { approve: !!approve }).finally(refreshChat);
   },
   async removeToken({ id }) { await api('DELETE', `/settings/tokens/${id}`); render(); },
 };
@@ -758,7 +1028,12 @@ const submits = {
     location.hash = '#/accounts';
     render();
   },
-  async addAccount(data) { await api('POST', `/projects/${pid()}/accounts`, data); render(); },
+  async addAccount(data, form) {
+    const label = data.label.trim() || `${form.dataset.name} ${platform(data.platform).name}`;
+    await api('POST', `/projects/${form.dataset.project}/accounts`, { ...data, label });
+    render();
+  },
+  async saveProject(data, form) { await api('PATCH', `/projects/${form.dataset.id}`, data); dialog.close(); render(); },
   async saveAccount(data, form) { await api('PATCH', `/accounts/${form.dataset.id}`, data); dialog.close(); render(); },
   async importFolder(data, form) {
     const button = $('button', form);
@@ -807,11 +1082,39 @@ const submits = {
     render();
   },
   async saveAi(data) {
-    const body = { enabled: !!data.enabled, model: data.model };
-    if (data.apiKey) body.apiKey = data.apiKey;
-    state.user = (await api('PUT', '/settings/ai', body)).user;
-    toast('AI settings saved.');
+    state.user = (await api('PUT', '/settings/ai', { enabled: !!data.enabled })).user;
+    toast('Saved.');
     render();
+  },
+  async addKey(data, form) {
+    const button = $('button', form);
+    button.disabled = true;
+    button.textContent = 'Checking the key…';
+    try {
+      state.user = (await api('POST', '/settings/keys', data)).user;
+      toast('Key saved.');
+    } finally {
+      render();
+    }
+  },
+  async sendChat(data, form) {
+    const text = data.text.trim();
+    if (!text) return;
+    if (!state.chatId) {
+      const created = await api('POST', `/projects/${pid()}/chats`);
+      state.chatId = created.chat.id;
+      localStorage.setItem(`rp.chat.${pid()}`, state.chatId);
+    }
+    if (data.keyId) localStorage.setItem('rp.chat.key', data.keyId);
+    localStorage.setItem('rp.chat.model', data.model);
+    state.chatLive = '';
+    const reply = await api('POST', `/chats/${state.chatId}/messages`, { text, keyId: data.keyId ? Number(data.keyId) : null, model: data.model });
+    form.querySelector('textarea').value = '';
+    if (state.data) state.data.chat = reply;
+    const log = $('#chat-log');
+    log.innerHTML = chatLog(reply).s;
+    log.scrollTop = log.scrollHeight;
+    chatControls(reply.chat);
   },
   async saveProfile(data) {
     state.user = (await api('PUT', '/settings/profile', data)).user;
@@ -830,6 +1133,22 @@ const submits = {
 };
 
 const changes = {
+  async keyModel(el) {
+    await api('PATCH', `/settings/keys/${el.dataset.id}`, { model: el.value });
+    toast('Model saved for this key.');
+  },
+  // Picking another key on Home also picks the model saved with it.
+  chatKey(el) {
+    const model = el.selectedOptions[0]?.dataset.model;
+    const select = el.form.querySelector('[name=model]');
+    if (model && [...select.options].some((o) => o.value === model)) select.value = model;
+  },
+  chatModel() {},
+  openChat(el) {
+    state.chatId = Number(el.value);
+    localStorage.setItem(`rp.chat.${pid()}`, state.chatId);
+    render();
+  },
   async switchProject(el) {
     if (el.value === 'new') {
       state.projectId = null;
@@ -858,6 +1177,7 @@ const changes = {
     const when = form.querySelector('[name=scheduledAt]').value;
     $('#compose-summary').textContent = v && a
       ? `${v} video${v === 1 ? '' : 's'} × ${a} account${a === 1 ? '' : 's'} = ${v * a} post${v * a === 1 ? '' : 's'}`
+      : !v && a ? `Going to ${a} account${a === 1 ? '' : 's'}. Now pick at least one video.`
       : 'Pick at least one video and one account.';
     const go = $('#compose-go');
     go.disabled = !(v && a);
@@ -885,6 +1205,20 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   guarded(changes[el.dataset.change])(e.target, el);
+});
+
+// Enter sends a chat message; Shift+Enter makes a new line.
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.matches?.('.chat-form textarea')) {
+    e.preventDefault();
+    if (!$('#chat-send').disabled) e.target.form.requestSubmit();
+  }
+});
+
+// The account menu closes when you click anywhere else.
+document.addEventListener('click', (e) => {
+  const menu = $('.menu[open]');
+  if (menu && (!e.target.closest('.menu') || e.target.closest('.pop a, .pop button'))) menu.removeAttribute('open');
 });
 
 window.addEventListener('hashchange', () => { readRoute(); render(); });
