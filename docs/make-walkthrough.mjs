@@ -89,6 +89,8 @@ try {
       [{ kicker: 'Behind the bar', headline: 'Why we roast on *Tuesdays*', seconds: 2.4 }, { headline: 'Fresh on the shelf by *Wednesday*', seconds: 2.6, animation: 'zoom' }]],
     ['meet-the-barista.mp4', 'Meet the barista: Ana', 'Ana has pulled 40,000 shots here. Ask her for the off-menu one.', '#coffee #barista #meettheteam',
       [{ kicker: 'Meet the team', headline: 'This is *Ana*', seconds: 2.2 }, { headline: '*40,000* shots and counting', seconds: 2.6, animation: 'slide' }]],
+    ['cold-brew.mp4', 'Cold brew takes 18 hours', 'We start tomorrow\'s cold brew tonight. Here is the whole wait, in 5 seconds.', '#coldbrew #coffee #barista',
+      [{ kicker: 'Corner Coffee', headline: 'Cold brew takes *18 hours*', seconds: 2.4 }, { headline: 'Tonight\'s work. *Tomorrow\'s* cup.', seconds: 2.6, animation: 'zoom' }]],
   ];
   for (const [file, title, description, hashtags, scenes] of clips) {
     await renderVideo(normalizeStoryboard({ format: 'vertical', scenes, style }), path.join(clipsDir, file));
@@ -155,6 +157,30 @@ try {
       }
     }
   }
+
+  // Posts that were on the accounts before ReelPilot, as "Include existing posts" reads them in.
+  const addEarlier = db.prepare(`INSERT INTO campaigns (project_id, name, imported, account_id) VALUES (?, ?, 1, ?)`);
+  const addOld = db.prepare(`INSERT INTO posts (campaign_id, project_id, account_id, platform, kind, title, status, post_url, finished_at, metrics_checked_at) VALUES (?, ?, ?, ?, 'video', ?, 'published', ?, ?, ?)`);
+  const earlier = {
+    instagram: [['Our first week open', 96, 5210, 0.08], ['How we steam oat milk', 61, 3340, 0.07], ['Sunday queue, 9 am', 44, 1980, 0.06], ['Tasting the new Ethiopian', 30, 1420, 0.05]],
+    tiktok: [['POV: the 7 am rush', 88, 22400, 0.11], ['Rating your coffee orders', 52, 9800, 0.09], ['Closing shift, in 15 seconds', 35, 4300, 0.07]],
+    youtube: [['A day at Corner Coffee', 120, 1890, 0.04], ['How to dial in espresso', 70, 2760, 0.05]],
+  };
+  for (const [platform, rows] of Object.entries(earlier)) {
+    const campaignId = Number(addEarlier.run(project.id, `Earlier posts on ${platform}`, ids[platform]).lastInsertRowid);
+    db.prepare(`UPDATE accounts SET import_existing = 1, imported_at = ? WHERE id = ?`).run(iso(13), ids[platform]);
+    for (const [title, daysAgo, views, likeRate] of rows) {
+      const postId = Number(addOld.run(campaignId, project.id, ids[platform], platform, title, `${link[platform]}${crypto.randomBytes(6).toString('hex')}`, iso(daysAgo), iso(1)).lastInsertRowid);
+      addMetric.run(postId, iso(1), views, Math.round(views * likeRate), Math.round(views * likeRate * 0.1), platform === 'instagram' ? null : Math.round(views * likeRate * 0.2), null);
+    }
+  }
+  // Two campaigns written by AI, waiting as drafts.
+  const addDraft = db.prepare(`INSERT INTO drafts (project_id, name, why, kind, video_id, title, description, hashtags, account_ids, storyboard, video_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const brew = video['cold-brew.mp4'];
+  addDraft.run(project.id, 'The 18-hour wait', 'Short process clips are your best format: "Latte art in 20 seconds" has 3 times your average views, and TikTok brings most of them.', 'video', brew.id,
+    brew.title, brew.description, brew.hashtags, JSON.stringify([ids.tiktok, ids.instagram, ids.youtube]), JSON.stringify({ scenes: clips.at(-1)[4] }), 'ready');
+  addDraft.run(project.id, 'Ask for the off-menu order', 'Text posts do better on LinkedIn than on X for you, and "Meet the barista" got the most comments.', 'text', null,
+    'What is your off-menu order?', 'Ana keeps a list of the drinks regulars invented. Tell us yours and the best one goes on the board for a week.', '#coffee', JSON.stringify([ids.linkedin, ids.x]), null, '');
   db.close();
 
   // --- the recording --------------------------------------------------------------
@@ -168,6 +194,7 @@ try {
       const tidy = () => {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.nodeValue.includes(dir)) n.nodeValue = n.nodeValue.replace(/\S*reelpilot-walkthrough-[A-Za-z0-9_-]+/g, 'reelpilot/data');
+        for (const el of document.querySelectorAll('[placeholder]')) if (el.placeholder.includes(dir)) el.placeholder = el.placeholder.replace(/\S*reelpilot-walkthrough-[A-Za-z0-9_-]+/g, 'reelpilot/data');
       };
       new MutationObserver(tidy).observe(document.body, { childList: true, subtree: true, characterData: true });
       const style = document.createElement('style');
@@ -270,7 +297,11 @@ try {
   await type('input[name=password]', login.password);
   await click('form[data-submit=login] button.primary');
   await page.waitForSelector('nav.nav');
-  await say('Everything is organised by project: one for each brand or client you post for.');
+  await moveTo('.setup');
+  await say('Home shows the path: add your projects, add their social accounts, bring in the posts already there, then start campaigns.', 500);
+  await cleanShot('home');
+  await moveTo('select.project');
+  await say('Everything is organised by project: one for each brand, client or influencer you post for.');
   await pick('select.project', { label: 'Trail Running Club' });
   await sleep(600);
   await pick('select.project', { label: 'Corner Coffee' });
@@ -280,6 +311,24 @@ try {
   await say('Add each social account to its project, then press Connect.');
   await say('A Chrome window opens on that site. You sign in there yourself, once. ReelPilot never sees your password.', 600);
   await cleanShot('accounts');
+  await moveTo('label.check:has(input[name=importExisting])');
+  await say('Tick "Include existing posts" and the posts already on that account are read into analytics, with their numbers.', 400);
+
+  await click(`button[data-act=renameProject][data-id="${project.id}"]`);
+  await page.waitForSelector('dialog[open] input[name=generatorDir]');
+  await page.evaluate(() => window.__raise());
+  await say('Does the project have its own recording studio or render script? Plug it in as the project\'s video generator.', 300);
+  await type('dialog[open] input[name=generatorDir]', 'examples/generator');
+  await type('dialog[open] input[name=generatorCommand]', 'node make-video.mjs');
+  await click('dialog[open] button[data-act=testGenerator]');
+  await page.waitForSelector('dialog[open] #generator-test.ok');
+  await page.evaluate(() => window.__raise());
+  await say('ReelPilot asks it what it can make, and AI-written campaigns then get their videos from it. Without one, the built-in video maker is used.', 600);
+  await cleanShot('generator');
+  await click('dialog[open] button[data-act=closeDialog]');
+  if (await page.locator('dialog[open]').count()) await page.keyboard.press('Escape');
+  await page.waitForSelector('dialog[open]', { state: 'detached', timeout: 5000 }).catch(() => {});
+  await call('PATCH', `/api/projects/${project.id}`, { generatorDir: '', generatorCommand: '' });
 
   await click('nav.nav a[href="#/library"]');
   await page.waitForSelector('button[data-act=campaignFor]');
@@ -302,6 +351,9 @@ try {
   await page.locator('input[name=warmupMinutes]').fill('1');
   await page.locator('input[name=warmupMinutes]').dispatchEvent('change');
   await say('Warm up first: ReelPilot watches that account\'s feed for a few minutes, and likes a few clips, before it posts.', 600);
+  await pick('select[name=warmupComments]', '1');
+  await type('textarea[name=commentLines]', 'This is so well done');
+  await say('Opt in to comments and it also leaves a few on other people\'s clips, from lines you wrote. They are public, so they are off unless you ask.', 600);
   await page.locator('.targets').evaluate((el) => scrollTo({ top: scrollY + el.getBoundingClientRect().top - 130, behavior: 'smooth' }));
   await sleep(900);
   await cleanShot('new-campaign');
@@ -317,6 +369,7 @@ try {
   const newest = async () => (await call('GET', `/api/projects/${project.id}/posts`)).posts.sort((a, b) => b.id - a.id)[0];
   const until = async (test, seconds) => { for (let i = 0; i < seconds * 4 && !test(await newest()); i += 1) await sleep(250); };
   await until((p) => /watched/.test(p.progress) || p.status !== 'uploading' && p.status !== 'queued', 30);
+  await moveTo('details.camp');
   await say('Campaigns: each campaign with its posts underneath, live. This one is warming up on the feed first.', 1500);
   // Most of the minute of warm-up is skipped in the video.
   cut(true);
@@ -343,6 +396,18 @@ try {
   if (await page.locator('dialog[open]').count()) await page.keyboard.press('Escape');
   await page.waitForSelector('dialog[open]', { state: 'detached', timeout: 5000 }).catch(() => {});
 
+  await scroll(0);
+  await click('button[data-act=queueFilter][data-key=history]');
+  await page.waitForSelector('.history');
+  await say('History: every campaign you have sent, with its views, likes and comments, and how it did against your average.', 900);
+  await cleanShot('history');
+  await click('button[data-act=queueFilter][data-key=all]');
+  await moveTo('.drafts .draft');
+  await say('AI can write your next campaigns from those numbers: the text, the format, the accounts and a video. On your own API key.', 500);
+  await moveTo('.drafts button[data-act=launchDraft]');
+  await say('They wait as drafts. Launch one, rehearse it with a dry run, or edit it first.', 400);
+  await cleanShot('drafts');
+
   await click('nav.nav a[href="#/analytics"]');
   await page.waitForSelector('select[data-change=analyticsEvery]');
   await moveTo('select[data-change=analyticsEvery]');
@@ -354,10 +419,10 @@ try {
   await say('Totals, views over time, and each platform side by side.', 600);
   await page.evaluate(() => scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }));
   await sleep(1000);
-  await say('And every campaign with each of its posts underneath.', 1200);
+  await say('Every campaign with each of its posts underneath, and the earlier posts that were read in from your accounts.', 1200);
   await page.evaluate(() => scrollTo({ top: 0, behavior: 'smooth' }));
   await sleep(700);
-  await say('That is ReelPilot: connect accounts, start a campaign, read the numbers. Setup steps are in the README.', 1500);
+  await say('That is ReelPilot: add projects and accounts, start campaigns, read the numbers. Setup steps are in the README.', 1500);
 
   recording = false;
   await Promise.race([loop, sleep(8000)]);

@@ -295,3 +295,27 @@ test('an idea from the model becomes a draft only for accounts that can take it'
   assert.equal(shapeDraft(idea({ format: 'text' }), [{ id: 1, platform: 'instagram' }], videos), null, 'no account takes it: no draft');
   assert.equal(shapeDraft(idea({ title: '', description: '' }), accounts, videos), null);
 });
+
+test('a generator command is split into words and checked before it is saved', async () => {
+  const { commandWords, checkGenerator, generatorOf } = await import('../server/generator.js');
+  assert.deepEqual(commandWords('node --import tsx "scripts/my studio.ts" --look \'night sky\''), ['node', '--import', 'tsx', 'scripts/my studio.ts', '--look', 'night sky']);
+  assert.deepEqual(checkGenerator({ dir: '', command: ' ' }), { dir: null, command: null });
+  assert.throws(() => checkGenerator({ dir: os.tmpdir(), command: '' }), /command/);
+  assert.throws(() => checkGenerator({ dir: '', command: 'node x.mjs' }), /folder/);
+  assert.throws(() => checkGenerator({ dir: path.join(os.tmpdir(), 'no-such-folder-here'), command: 'node x.mjs' }), /does not exist/);
+  assert.deepEqual(checkGenerator({ dir: os.tmpdir(), command: 'node x.mjs' }), { dir: path.resolve(os.tmpdir()), command: 'node x.mjs' });
+  assert.equal(generatorOf({ generator_dir: null, generator_cmd: null }), null);
+  assert.deepEqual(generatorOf({ generator_dir: '/repo', generator_cmd: 'node make.mjs' }), { dir: '/repo', words: ['node', 'make.mjs'] });
+});
+
+test('a draft asks the project generator for its video only when the project has one', async () => {
+  const { shapeDraft } = await import('../server/drafts.js');
+  const accounts = [{ id: 1, platform: 'instagram' }, { id: 2, platform: 'x' }];
+  const idea = { name: 'Skit', why: 'w', format: 'video', platforms: [], title: 'Hook', description: 'Text', hashtags: '', videoId: null, scenes: [], studio: '{"reel":"bird"}' };
+  const made = shapeDraft(idea, accounts, [], new Set(), { generator: true });
+  assert.deepEqual([made.kind, made.studio, made.storyboard], ['video', { reel: 'bird' }, null]);
+  assert.equal(shapeDraft(idea, accounts, [], new Set()).kind, 'text', 'without a generator there is nothing to show, so it is text');
+  assert.equal(shapeDraft({ ...idea, studio: 'not json' }, accounts, [], new Set(), { generator: true }).kind, 'text');
+  const fromLibrary = shapeDraft({ ...idea, videoId: 7 }, accounts, [{ id: 7 }], new Set(), { generator: true });
+  assert.deepEqual([fromLibrary.videoId, fromLibrary.studio], [7, null], 'a library video wins over the generator');
+});

@@ -267,7 +267,10 @@ export async function writeCampaigns(userId, facts, count, platformIds) {
       + '- description: the post text, one to four short sentences in the voice of their own earlier text, ending with a question or a call to action where that fits. No hashtags here.\n'
       + '- hashtags: three to six, separated by spaces, each starting with #. Reuse the ones attached to their better posts.\n'
       + '- For "video" and "picture", give the video one of two ways. Either videoId: a library video that fits the idea and has been posted little (never the same video in two campaigns), with scenes []. Or scenes for a new video, with videoId null: three to six text scenes that open on the hook and end on the call to action, 10 to 25 seconds in total. A scene has a headline of at most 8 words (wrap the words to emphasise in *asterisks*), and may have a kicker (a few words above it), a body sentence, up to four bullets, and seconds (use 0 to let the length follow the text). Use empty strings and empty lists for what a scene does not use.\n'
-      + '- For "text": videoId null and scenes [].\n\n'
+      + '- For "text": videoId null and scenes [].\n'
+      + (facts.videoGenerator
+        ? '- This project has its own video generator, described in videoGenerator. A new video for this project is made by it, not from scenes: give studio, a JSON object written as text that follows videoGenerator.input exactly and uses only choices it lists, with videoId null and scenes []. Write the title, description and hashtags to fit what that video shows. Prefer what the generator offers that has been posted least on the chosen platforms (compare with the titles of their earlier posts), unless the numbers say to repeat something. When a library video is used instead, studio is "".\n\n'
+        : '- studio: always "".\n\n')
       + 'Lean on what worked (subject, platform, format) without copying an old post word for word. Most campaigns should use what performs best; one may be an experiment with something untried, and its why says so. '
       + 'Write in the language of their existing posts. Do not promise offers, quote people, or state facts about the brand or its products that are not in the data.',
     prompt: `Their results and material, as JSON:\n${JSON.stringify(facts, null, 1)}`,
@@ -284,6 +287,7 @@ export async function writeCampaigns(userId, facts, count, platformIds) {
               platforms: { type: 'array', items: { type: 'string', enum: platformIds } },
               title: text, description: text, hashtags: text,
               videoId: { type: ['integer', 'null'] },
+              studio: text,
               scenes: {
                 type: 'array',
                 items: {
@@ -294,7 +298,7 @@ export async function writeCampaigns(userId, facts, count, platformIds) {
                 },
               },
             },
-            required: ['name', 'why', 'format', 'platforms', 'title', 'description', 'hashtags', 'videoId', 'scenes'],
+            required: ['name', 'why', 'format', 'platforms', 'title', 'description', 'hashtags', 'videoId', 'studio', 'scenes'],
             additionalProperties: false,
           },
         },
@@ -304,6 +308,29 @@ export async function writeCampaigns(userId, facts, count, platformIds) {
     },
   });
   return Array.isArray(campaigns) ? campaigns : [];
+}
+
+/**
+ * One comment for the clip on screen during a warm-up, from its caption.
+ * @returns {Promise<string>} the comment, or '' when there is nothing fitting to say
+ */
+export async function writeComment(userId, { platform, clip, brand }) {
+  if (OPTIONS.aiStandIn) {
+    const standIn = await import(pathToFileURL(path.resolve(OPTIONS.aiStandIn)).href);
+    return standIn.comment ? standIn.comment({ platform, clip, brand }) : '';
+  }
+  const { comment } = await askJson(userId, 'comment', {
+    asked: true,
+    maxTokens: 2000,
+    system:
+      'You write one comment that a viewer leaves under a short video, as the account described. You are given only the video\'s caption.\n'
+      + 'Write a single short reaction to what the caption says, at most 90 characters, in the caption\'s language, the way a person types: specific to this clip, friendly, no selling. '
+      + 'No links, no hashtags, no @mentions, no mention of the account\'s own brand or content, no questions asking people to follow or visit anything, and at most one emoji.\n'
+      + 'Return an empty string instead when the caption is too thin to react to, or the clip is about news, politics, religion, health, death, a crime or an accident, involves children, is an advert or a giveaway, or anything else where a stranger\'s remark could be unwelcome.',
+    prompt: `Platform: ${platform}\nThe account commenting: ${brand}\n\nCaption of the video:\n${String(clip).slice(0, 600)}`,
+    schema: { type: 'object', properties: { comment: { type: 'string' } }, required: ['comment'], additionalProperties: false },
+  });
+  return String(comment || '').replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
 /** Last resort for analytics: read the numbers out of the page text. */

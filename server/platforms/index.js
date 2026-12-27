@@ -21,6 +21,9 @@ export const platformList = () => list.map((p) => ({
   kinds: p.kinds || ['video'],
   // The feed a warm-up watches on this platform, if it has one.
   feed: p.feed?.name || null,
+  // Whether a warm-up can leave comments there, and whether a clip's caption can be read to write one.
+  comments: !!p.feed?.comment,
+  readsClips: !!p.feed?.caption,
 }));
 
 /** True when the account's saved browser profile still holds the platform's sign-in cookie. */

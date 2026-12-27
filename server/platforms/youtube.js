@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, clickInViewport, listTiles, uniquePosts, tileTitle } from './util.js';
+import { parseCount, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, tileTitle } from './util.js';
 
 export default {
   id: 'youtube',
@@ -16,6 +16,14 @@ export default {
     url: 'https://www.youtube.com/shorts',
     next: (page) => page.keyboard.press('ArrowDown'),
     like: (page) => clickInViewport(page, 'ytd-reel-video-renderer[is-active] button[aria-label^="like this video" i][aria-pressed="false"], ytd-reel-video-renderer[is-active] #like-button button, button[aria-label^="like this video" i][aria-pressed="false"]'),
+    caption: (page) => textInViewport(page, 'yt-shorts-video-title-view-model, [class*="ShortsVideoTitle"]'),
+    comment: async (page, text) => {
+      if (!(await clickInViewport(page, 'button[aria-label="View comments"]'))) return false;
+      await page.waitForTimeout(2500);
+      // The line that says "Add a comment..." turns into the real box when clicked.
+      await clickInViewport(page, '#simplebox-placeholder, #placeholder-area');
+      return commentOnClip(page, text, { box: '#contenteditable-root', send: '#submit-button button, ytd-button-renderer#submit-button button', close: 'ytd-engagement-panel-section-list-renderer button[aria-label="Close"], #visibility-button button[aria-label="Close"]' });
+    },
   },
   usesTitle: true,
   notes: 'Vertical videos up to 3 minutes are published as Shorts automatically.',

@@ -161,3 +161,59 @@ export async function clickInViewport(page, selector) {
     return false;
   }, selector);
 }
+
+/** The text of the first element matching `selector` whose middle is on screen. */
+export async function textInViewport(page, selector, max = 400) {
+  return page.evaluate(({ sel, max: limit }) => {
+    const vh = window.innerHeight;
+    for (const el of document.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (r.width > 0 && mid > 0 && mid < vh && text) return text.slice(0, limit);
+    }
+    return '';
+  }, { sel: selector, max });
+}
+
+/**
+ * Leaves one comment on the clip in view: open its comments, type, send, close.
+ * Each step is a selector for the element on screen. True when the comment was sent.
+ */
+export async function commentOnClip(page, text, { open, box, send, close }) {
+  const pause = (ms) => page.waitForTimeout(ms);
+  const onScreen = (selector) => page.evaluateHandle((sel) => {
+    const vh = window.innerHeight;
+    for (const el of document.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      if (r.width > 0 && r.height > 0 && mid > 0 && mid < vh) return el;
+    }
+    return null;
+  }, selector).then((handle) => handle.asElement());
+  if (open && !(await clickInViewport(page, open))) return false;
+  let sent = false;
+  try {
+    let input = null;
+    for (let tries = 0; tries < 16 && !input; tries += 1) {
+      input = await onScreen(box);
+      if (!input) await pause(500);
+    }
+    if (!input) return false;
+    await input.click();
+    await pause(300);
+    await page.keyboard.type(text, { delay: 30 });
+    await pause(500);
+    if (!send || !(await clickInViewport(page, send))) await page.keyboard.press('Enter');
+    await pause(1500);
+    sent = true;
+  } catch {
+    // A panel that would not open or take text: no comment this time.
+  } finally {
+    if (close) {
+      if (!(await clickInViewport(page, close).catch(() => false))) await page.keyboard.press('Escape').catch(() => {});
+      await pause(400);
+    }
+  }
+  return sent;
+}

@@ -4,21 +4,23 @@ Post a video, a picture or a text update to all your social accounts in one go, 
 
 You start a **campaign** once and ReelPilot sends it to Instagram, TikTok, YouTube, X and LinkedIn for you. It runs on your own computer and posts through your own signed-in browser, so there are no platform API keys to apply for and your passwords never leave your machine.
 
-**[Watch the 3-minute walkthrough](public/walkthrough.mp4)** (press "View raw" to download it if it does not play in the browser). The same video is inside the app: click your initial at the top right → **Walkthrough**.
+**[Watch the 5-minute walkthrough](public/walkthrough.mp4)** (press "View raw" to download it if it does not play in the browser). The same video is inside the app: click your initial at the top right → **Walkthrough**.
 
 ![The Campaigns page: each campaign with one post per account](docs/screenshots/campaigns.png)
 
 ## What it does
 
-- **Projects.** One project for each brand or client. Each has its own accounts, videos, campaigns and numbers.
+- **Projects.** One project for each brand, client or influencer you post for. Each has its own accounts, videos, campaigns and numbers.
 - **Accounts.** Connect as many accounts as you manage. Each one stays signed in, in its own Chrome profile. You sign in yourself, once, in a normal Chrome window.
 - **Campaigns.** One thing to say, sent to the accounts you pick. Each account gets one post, as a **video**, a **picture** taken from the video, or **text only**.
-- **Warm-up (optional).** Before an account posts, ReelPilot can watch that account's feed for a few minutes and like a few clips, the way you would before posting.
+- **Warm-up (optional).** Before an account posts, ReelPilot can watch that account's feed for a few minutes and like a few clips, the way you would before posting. If you opt in, it also leaves a few comments.
 - **Live status.** Every post shows where it is. If one fails, the rest still go out; you retry that one, or post it yourself and paste the link.
 - **Analytics.** Views, likes, comments and shares are read from each post every hour, every 12 or 24 hours, or when you press a button.
 - **Earlier posts.** ReelPilot can read in the posts that were already on an account before you connected it, so the numbers cover your whole account and not just what ReelPilot sent.
+- **History.** Every campaign you have sent, with its views, likes, comments and shares, and how it did against your average.
 - **Suggestions.** After each analytics run ReelPilot tells you what your own numbers say to post next.
 - **Draft campaigns (optional).** Press **Write 1**, **5** or **10** and AI writes that many complete campaigns from your analytics. They wait as drafts; you press **Launch**. It needs your own Anthropic API key.
+- **Your own video generator (optional).** If a project already has something that makes its videos, such as a game with a recording studio, plug it in and ReelPilot uses it for that project's new videos.
 - **Assistant (optional).** A chat on the Home page that makes simple videos and starts campaigns for you. It needs your own Anthropic API key.
 
 ## 1. What you need
@@ -63,18 +65,20 @@ npm run desktop-icon
 
 ## 3. First steps
 
+The Home page lists these steps and ticks them off as you go.
+
 1. **Create your user.** On the first screen choose **Create account**. This user exists only on your computer.
-2. **Create a project** for the brand you post for. Add more from the project menu at the top.
-3. **Accounts → Add account**, once per social account, then press **Connect**. A Chrome window opens on that site's sign-in page. Sign in as you normally do, including any two-factor code. The window closes by itself when you are in.
-4. **Videos → Add videos**, or import a folder. Give each a title, text and hashtags (see [Captions](#captions)). Skip this for text-only posts.
-   Tick **Include existing posts in analytics** when you add an account and its earlier posts are read in right after you connect it. For an account you already added, press **Import existing posts** next to it.
-5. **Campaigns → New campaign.**
+2. **Add your projects**, one for each brand, client or influencer you post for. Add more from the project menu at the top.
+3. **Add each project's social accounts.** **Accounts → Add account**, once per social account, then press **Connect**. A Chrome window opens on that site's sign-in page. Sign in as you normally do, including any two-factor code. The window closes by itself when you are in.
+4. **Bring in the posts already there (optional).** Tick **Include existing posts in analytics** when you add an account and its earlier posts are read in right after you connect it. For an account you already added, press **Import existing posts** next to it.
+5. **Videos → Add videos**, or import a folder. Give each a title, text and hashtags (see [Captions](#captions)). Skip this for text-only posts. If the project has its own way of making videos, see [Your own video generator](#your-own-video-generator).
+6. **Campaigns → New campaign.**
    - Pick a video, or **Text only**.
    - Check the title, text and hashtags.
-   - Tick the accounts. For each one choose **Video**, **Picture** or **Text only**, and tick **Warm up first** if you want it.
+   - Tick the accounts. For each one choose **Video**, **Picture** or **Text only**, and tick **Warm up first** if you want it. Comments during the warm-up are a separate choice, off by default.
    - Tick **Dry run** the first time: ReelPilot does every step on the real site and stops before the final post button. Open the post afterwards to see a screenshot of what would have gone out, then press **Post for real**.
-6. **Campaigns** shows every campaign with its posts and their progress.
-7. **Analytics** fills in once posts are published. Choose how often numbers are collected at the top of that page.
+7. **Campaigns** shows every campaign with its posts and their progress. Its **History** tab lists what you have sent and how each campaign did.
+8. **Analytics** fills in once posts are published. Choose how often numbers are collected at the top of that page.
 
 To try all of this without touching a real account, add an account on the **Sandbox** platform. It is a pretend social network built into ReelPilot.
 
@@ -99,9 +103,16 @@ Everything is a tree: **project → campaigns → posts**. A campaign has one po
 
 ### Warm-up
 
-Tick **Warm up first** on any account whose platform has a feed, and set the length (1 to 15 minutes). Before that account's post goes out, ReelPilot opens its Reels, For You or Shorts feed in the account's own window, stays on each clip for a few seconds, and moves on. With **Like a few clips** ticked it likes up to 3 along the way. It never comments, follows or messages. A dry run skips the warm-up, and a retry within half an hour does not repeat it.
+Tick **Warm up first** on any account whose platform has a feed, and set the length (1 to 15 minutes). Before that account's post goes out, ReelPilot opens its Reels, For You or Shorts feed in the account's own window, stays on each clip for a few seconds, and moves on. With **Like a few clips** ticked it likes up to 3 along the way. It never follows or messages. A dry run skips the warm-up, and a retry within half an hour does not repeat it.
 
-This is automated activity on your account. Every platform's terms restrict that, and accounts can be limited for it. Keep warm-ups short, and decide for yourself whether to use them.
+**Comments are opt-in.** Under **Comments**, choose 1, 2 or 3 per account and ReelPilot leaves that many comments on other people's clips during the warm-up, on Instagram, TikTok and YouTube. There are two ways to supply the words:
+
+- **Your own lines.** Type them under **Your comments**, one per line. Each line is used once, on a clip picked along the way, so write lines that fit any clip.
+- **Written for the clip.** Leave the box empty and, with an API key saved, a model reads the clip's caption and writes one short comment about it. It skips clips with a thin caption or a sensitive subject. This works on TikTok and YouTube; Instagram's Reels feed shows no caption to read, so Instagram needs your own lines.
+
+Every comment is written to the post's log, so you can see exactly what was said and where.
+
+This is automated activity on your account. Every platform's terms restrict that, and accounts can be limited for it. Comments are public and carry your account's name, and generic ones read as spam. Keep warm-ups short, use comments sparingly, and decide for yourself whether to use either. If a platform asks the account to prove a person is there (TikTok's puzzle, for example), ReelPilot stops and says so. It never solves these; open the account with **Connect** and do it yourself.
 
 ### When a post does not go out
 
@@ -118,6 +129,12 @@ A campaign keeps going when one post fails. Each post ends in one of these state
 | Check needed | The post button was clicked but the post could not be confirmed, so it may or may not be live. | Look at the account, then say whether it went out. ReelPilot never retries these by itself, so nothing is posted twice. |
 
 A post you finish by hand counts like any other: once it has a link, its numbers are collected with the rest. Every post keeps a step-by-step log and a screenshot of where it stopped.
+
+### History
+
+**Campaigns → History** is the record of what you have sent: one row per campaign with the date, the accounts it went to, its views, likes, comments and shares, the account it did best on, and a bar that compares it with your average campaign. The best one so far is marked. Dry runs and posts that did not go out are left out. Click a campaign to see its posts.
+
+![History: each campaign you have sent and how it did](docs/screenshots/history.png)
 
 ## Analytics and suggestions
 
@@ -153,11 +170,34 @@ On **Campaigns** (and under the suggestions in Analytics) press **Write 1**, **W
 - a name and one line on **why**, pointing at the numbers it comes from;
 - the title, text and hashtags;
 - a format (video, picture or text only) and the accounts that can take it;
-- a video: one from your library that has not been posted yet, or a new one that ReelPilot makes from the scenes the model wrote (this takes a minute per video, and needs ffmpeg).
+- a video: one from your library that has not been posted yet, or a new one. A new video comes from the project's [own generator](#your-own-video-generator) if it has one; otherwise ReelPilot makes it from the scenes the model wrote (this takes a minute per video, and needs ffmpeg).
 
 Nothing is posted until you say so. On each draft: **Launch** starts it as a normal campaign, **Dry run** rehearses it, **Edit** opens it in the campaign form so you can change anything first, and **Remove** throws it away.
 
 This runs on your own Anthropic API key (**Settings → API keys**); writing 10 campaigns is one larger request, and **Settings → Token usage** shows what it cost. Read each draft before launching it: the model can be wrong about your product.
+
+## Your own video generator
+
+Out of the box, new videos are animated text scenes that ReelPilot renders itself. If a project already has something better, such as a game with a recording studio, a template renderer or a script around a camera tool, name it in the project's settings and ReelPilot uses it whenever a new video is needed for that project: for AI-written drafts and for videos you ask the assistant to make. Each project can have a different generator, or none.
+
+**Accounts → Settings** (next to the project's name) **→ Video generator**: give the **folder** it lives in, usually the project's repo, and the **command** to run there. **Save and test the generator** runs it once and shows what it says it can make.
+
+![Project settings: a folder and a command for the project's video generator](docs/screenshots/generator.png)
+
+A generator is any program that answers two commands:
+
+```bash
+<command> describe                      # prints one JSON object: what it can make
+<command> make <brief.json> <out.mp4>   # makes one video
+```
+
+- **`describe`** prints `{ "name", "about", "input", ... }`. `input` says how to write the request it takes; anything else you add (a list of scenes to choose from, limits) is handed to the model along with it, so campaigns ask for something the generator can really make. Keep it under 24,000 characters.
+- **`make`** reads the brief, `{ "project", "title", "description", "hashtags", "studio": { ... } }`, where `studio` is the request written for your generator, and writes the video to the path it is given. Lines it prints are shown as progress on the draft. Exit code 0 with the file in place means it worked; otherwise the last line on standard error is shown as the reason. It has 20 minutes.
+- Both run in the generator's folder with `REELPILOT_HOME` (ReelPilot's folder, in case you want to reuse its `playwright-core`) and `CHROME_PATH` set.
+
+[`examples/generator/make-video.mjs`](examples/generator/make-video.mjs) is a complete generator in 40 lines to copy from. The command runs on your computer with your own rights, like anything you start in a terminal, so only point a project at a program you trust.
+
+One real use: a game whose in-game studio plays scripted, animated skits. Its generator lists the skits with their lines in `describe`, and for `make` it films the chosen skit frame by frame in a hidden Chrome and adds the recorded voice-over. A generator can only make what it knows how to make. A studio with fixed scenes gives you those scenes, not new ones; to get new videos, add scenes to the studio and they show up in `describe`.
 
 ## Captions
 
@@ -229,15 +269,19 @@ Sites change their pages often, so do a **dry run** per platform and format firs
 | Instagram | Video published; picture checked by dry run; Reels feed browsed for the warm-up |
 | X | Video published; picture and text only checked by dry run |
 | YouTube | Video published; Shorts feed browsed for the warm-up |
-| TikTok | Runs to the end, but TikTok accepted the test post and never showed it on the account, so it ended as "Check needed". Treat TikTok posting as unproven. For You feed browsed for the warm-up. |
+| TikTok | Runs to the end, but TikTok accepted two test posts and never showed them on the account, so they ended as "Check needed". The same account was later shown TikTok's "prove you are a person" puzzle, which is the likely reason. Treat TikTok posting as unproven. For You feed browsed for the warm-up. |
 | LinkedIn | Written from how the site is built; not yet run on the real site in any format |
 
 Reading in existing posts was checked on real profiles for Instagram, X and YouTube (the list of posts with their dates and titles). The TikTok test account had no posts to list and LinkedIn has not been run, so treat those two as unproven. Draft campaigns are tested with a scripted stand-in for the model.
 
-"Browsed for the warm-up" means the feed opened and moved from clip to clip with the like button found; liking on the real sites has not been exercised yet. The engine, all three formats, the warm-up, analytics, suggestions and the dashboard are covered by an end-to-end test against the Sandbox in real Chrome.
+"Browsed for the warm-up" means the feed opened and moved from clip to clip with the like button found; liking on the real sites has not been exercised yet. **Comments have never been sent on a real site.** The comment box was found on Instagram and YouTube without typing in it, TikTok showed its puzzle instead, and the whole path is tested only on the Sandbox. Try one comment on your own account before relying on it.
+
+A project's own video generator was run for real against one game's recording studio (a 17-second 1080×1920 video with voice-over, in about 25 seconds). Having the model choose what to ask that generator for is tested with the scripted stand-in only.
+
+The engine, all three formats, the warm-up with and without comments, analytics, history, suggestions, drafts, the generator and the dashboard are covered by an end-to-end test against the Sandbox in real Chrome.
 
 ```bash
-npm test            # captions, campaign planning, suggestions, drafts, number parsing, caption sheets, encryption, storyboards
+npm test            # captions, campaign planning, suggestions, drafts, generators, number parsing, caption sheets, encryption, storyboards
 npm run test:e2e    # the whole pipeline against the Sandbox in headless Chrome (needs ffmpeg)
 node docs/make-walkthrough.mjs   # records the walkthrough video and the screenshots above, on made-up data
 ```
@@ -258,10 +302,12 @@ server/
   llm.js            saved keys, models and the small AI calls (Anthropic SDK)
   assistant.js      the Home assistant: its tools, the approval step, the chat loop
   library.js        adding videos and starting campaigns (shared by the API and the assistant)
+  generator.js      a project's own video generator: the two commands it answers
   studio/render.js  storyboard to MP4 (headless Chrome frames piped to ffmpeg)
   media.js          ffprobe, thumbnails, pictures from a video, caption sheets
   sandbox-site.js   the pretend social network
 public/             the dashboard (no build step) and the walkthrough video
+examples/generator/ a small video generator to copy from
 bin/reelpilot.mjs   command line client
 bin/desktop-icon.mjs  makes the desktop icon
 ```
@@ -272,7 +318,8 @@ bin/desktop-icon.mjs  makes the desktop icon
 - Installers: there is no packaged Mac or Windows app yet; you start it from the folder.
 - Your own photos (pictures come from a video frame), carousels, YouTube thumbnails and playlists, cover selection, per-post privacy settings.
 - Providers other than Anthropic for the assistant and AI assist.
-- Videos beyond animated text, pictures and music: no screen recordings, voice-over or stock footage yet.
+- Built-in videos beyond animated text, pictures and music: no screen recordings, voice-over or stock footage. A project's own generator can make anything.
+- Replies, follows and messages. The warm-up only watches, likes and, if you opt in, comments.
 
 ## License
 

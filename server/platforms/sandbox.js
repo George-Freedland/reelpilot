@@ -1,5 +1,5 @@
 import { BASE_URL } from '../config.js';
-import { countsFromText, clickInViewport, listTiles, uniquePosts, tileTitle } from './util.js';
+import { countsFromText, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, tileTitle } from './util.js';
 
 // A pretend social network served by ReelPilot itself (see sandbox-site.js).
 // It behaves like the real ones (sign-in cookie, file chooser, upload wait,
@@ -23,6 +23,8 @@ export default {
     url: `${SITE}/feed`,
     next: (page) => page.keyboard.press('ArrowDown'),
     like: (page) => clickInViewport(page, 'button[data-test="like"]:not(.on)'),
+    caption: (page) => textInViewport(page, '.reel h3'),
+    comment: (page, text) => commentOnClip(page, text, { box: 'input[data-test="comment-box"]', send: 'button[data-test="comment-send"]' }),
   },
   notes: 'A local test network. Nothing leaves your machine.',
 

@@ -19,6 +19,12 @@ export async function campaigns(facts, count) {
   const top = facts.earlierPosts?.mostViewed?.[0];
   const unused = facts.libraryVideos.find((v) => !v.timesPosted);
   const ideas = [
+    // A project with its own generator gets a video asked of it, in the words its description gives.
+    takes('video') && facts.videoGenerator && {
+      name: 'Made by the generator', why: `The project's generator (${facts.videoGenerator.name}) makes this one.`,
+      format: 'video', platforms: [], title: 'A card from the generator', description: 'Made by this project\'s own generator.', hashtags: '#standin',
+      videoId: null, scenes: [], studio: JSON.stringify({ colour: facts.videoGenerator.colours[1], seconds: 3 }),
+    },
     takes('video') && {
       name: 'Follow up the top post', why: top ? `Your earlier post "${top.text}" has ${top.views} views, the most of ${facts.earlierPosts.count}.` : 'No numbers yet; this shows what a first video does.',
       format: 'video', platforms: facts.accounts.map((a) => a.platform), title: 'What we learned from our best post', description: 'Three things that worked. Which one surprised you?',
@@ -37,6 +43,11 @@ export async function campaigns(facts, count) {
     { name: 'An idea with nothing to show', why: 'Checks that a bad answer is tidied.', format: 'picture', platforms: ['nowhere'], title: 'Falls back to text', description: 'No video and no scenes were given.', hashtags: '', videoId: 999999, scenes: [] },
   ].filter(Boolean);
   return Array.from({ length: count }, (_, i) => ({ ...ideas[i % ideas.length], name: `${ideas[i % ideas.length].name}${i >= ideas.length ? ` ${i + 1}` : ''}` }));
+}
+
+/** Stands in for the model that writes a warm-up comment from a clip's caption. */
+export async function comment({ clip }) {
+  return clip ? `Love this one: ${clip}` : '';
 }
 
 export default async function standIn({ messages }) {

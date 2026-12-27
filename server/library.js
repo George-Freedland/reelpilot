@@ -8,6 +8,7 @@ import { platforms } from './platforms/index.js';
 import { compose } from './captions.js';
 import { probe, makeThumb, makePicture, picturePath } from './media.js';
 import * as worker from './worker.js';
+import { generatorOf, runGenerator } from './generator.js';
 import { normalizeStoryboard, normalizeStyle, renderVideo } from './studio/render.js';
 
 // Things both the HTTP API and the assistant do to a project: add a video to
@@ -60,22 +61,26 @@ export const savedStyle = (project) => {
  * and adds it to the library. `input` has title, description, hashtags, format,
  * scenes, style and audio.
  */
-export async function makeVideo(project, input, { signal, onProgress } = {}) {
+export async function makeVideo(project, input, { signal, onProgress, onNote } = {}) {
   const title = str(input.title, 300);
   if (!title) throw new Error('The video needs a title.');
   const dir = videoFolder(project);
-  const storyboard = normalizeStoryboard(input, { style: savedStyle(project), assetsDir: dir });
+  // A project with its own generator makes the video there when the request is written for it.
+  const studio = input.studio && typeof input.studio === 'object' && !Array.isArray(input.studio) && generatorOf(project) ? input.studio : null;
+  const storyboard = studio ? null : normalizeStoryboard(input, { style: savedStyle(project), assetsDir: dir });
 
   const stem = `${new Date().toISOString().slice(0, 10)}-${slugify(title)}`;
   let file = path.join(dir, `${stem}.mp4`);
   for (let n = 2; fs.existsSync(file); n += 1) file = path.join(dir, `${stem}-${n}.mp4`);
 
-  await renderVideo(storyboard, file, { signal, onProgress });
   const meta = { title, description: str(input.description), hashtags: str(input.hashtags, 1000) };
-  // The text and the storyboard travel with the file, so the folder is useful on its own.
-  fs.writeFileSync(file.replace(/\.mp4$/, '.json'), `${JSON.stringify({ ...meta, storyboard: { format: input.format, style: input.style, scenes: input.scenes, audio: input.audio } }, null, 2)}\n`);
+  if (studio) await runGenerator(project, { project: project.name, ...meta, studio }, file, { signal, onProgress: onNote });
+  else await renderVideo(storyboard, file, { signal, onProgress });
+  // The text and what the video was made from travel with the file, so the folder is useful on its own.
+  const source = studio ? { studio } : { storyboard: { format: input.format, style: input.style, scenes: input.scenes, audio: input.audio } };
+  fs.writeFileSync(file.replace(/\.mp4$/, '.json'), `${JSON.stringify({ ...meta, ...source }, null, 2)}\n`);
   const video = await addVideo(project.id, file, path.basename(file), false, meta);
-  return { video, file, storyboard };
+  return { video, file, storyboard, studio };
 }
 
 export const KIND_NAMES = { video: 'video', image: 'picture', text: 'text-only' };
@@ -147,6 +152,11 @@ export function planCampaign(project, input) {
     const wants = t.warmup === undefined || t.warmup === null ? !input.targets?.length : !!t.warmup;
     t.warmupMinutes = warmupMinutes && wants && platforms[t.account.platform].feed ? warmupMinutes : 0;
   }
+  // Comments during the warm-up are off unless asked for: a few at most, from the person's own lines or written per clip.
+  const warmupComments = warmupMinutes ? Math.max(0, Math.min(Math.round(Number(input.warmupComments)) || 0, worker.WARMUP_LIMITS.comments)) : 0;
+  const commentLines = warmupComments
+    ? [...new Set(str(input.commentLines, 2000).split('\n').map((l) => l.replace(/\s+/g, ' ').trim().slice(0, 150)).filter(Boolean))].slice(0, 20).join('\n')
+    : '';
 
   const dryRun = input.dryRun ? 1 : 0;
   let scheduledAt = null;
@@ -160,13 +170,13 @@ export function planCampaign(project, input) {
   // Text written for one platform on the video still applies while the campaign uses the video's own text.
   const source = { ...text, original_name: video?.original_name, overrides: sameAsVideo ? video.overrides : '{}' };
   const posts = targets.map(({ account, kind, warmupMinutes: minutes }) => ({ account, kind, warmupMinutes: minutes, ...compose(account.platform, source) }));
-  return { video, text, targets, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes };
+  return { video, text, targets, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes, warmupComments, commentLines };
 }
 
 /** Starts a campaign: one post per chosen account, then wakes the worker. */
 export async function createCampaign(project, input) {
   const plan = planCampaign(project, input);
-  const { video, text, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes } = plan;
+  const { video, text, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes, warmupComments, commentLines } = plan;
   if (video && posts.some((p) => p.kind !== 'text') && !fs.existsSync(video.file_path)) throw bad(`The video file is missing: ${video.file_path}`);
 
   // The picture is made first, so a campaign never starts with a post it cannot send.
@@ -180,15 +190,15 @@ export async function createCampaign(project, input) {
 
   const created = db.transaction(() => {
     const { lastInsertRowid: campaignId } = run(
-      `INSERT INTO campaigns (project_id, name, video_id, title, description, hashtags, picture_at, has_picture, dry_run, scheduled_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      project.id, name, video?.id ?? null, text.title, text.description, text.hashtags, pictureAt, draft ? 1 : 0, dryRun, scheduledAt,
+      `INSERT INTO campaigns (project_id, name, video_id, title, description, hashtags, picture_at, has_picture, dry_run, scheduled_at, comment_lines)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      project.id, name, video?.id ?? null, text.title, text.description, text.hashtags, pictureAt, draft ? 1 : 0, dryRun, scheduledAt, commentLines || null,
     );
     const ids = posts.map((p) => Number(run(
-      `INSERT INTO posts (campaign_id, project_id, video_id, account_id, platform, kind, title, caption, dry_run, scheduled_at, warmup_minutes, warmup_likes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO posts (campaign_id, project_id, video_id, account_id, platform, kind, title, caption, dry_run, scheduled_at, warmup_minutes, warmup_likes, warmup_comments)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       campaignId, project.id, p.kind === 'text' ? null : video.id, p.account.id, p.account.platform, p.kind, p.title, p.caption, dryRun, scheduledAt,
-      p.warmupMinutes, p.warmupMinutes ? warmupLikes : 0,
+      p.warmupMinutes, p.warmupMinutes ? warmupLikes : 0, p.warmupMinutes && platforms[p.account.platform].feed?.comment ? warmupComments : 0,
     ).lastInsertRowid));
     return { campaignId: Number(campaignId), postIds: ids };
   })();

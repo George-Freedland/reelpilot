@@ -1,5 +1,9 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, profileLinks, newPostLink, clickInViewport, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
+import { parseCount, profileLinks, newPostLink, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
+
+const HUMAN_CHECK = 'TikTok is asking this account to prove a person is there (a puzzle). ReelPilot does not solve these. Open the account with Connect on the Accounts page, solve it yourself in that window, then try again.';
+/** True while TikTok shows its "are you human" puzzle over the page. */
+const humanCheck = (page) => page.evaluate(() => [...document.querySelectorAll('#captcha_close_button, [id^="captcha" i], [class*="captcha" i]')].some((el) => el.getClientRects().length > 0)).catch(() => false);
 
 export default {
   id: 'tiktok',
@@ -21,6 +25,14 @@ export default {
       await page.keyboard.press('l');
       return true;
     },
+    caption: (page) => textInViewport(page, '[data-e2e="video-desc"], [data-e2e="browse-video-desc"]'),
+    comment: (page, text) => commentOnClip(page, text, {
+      open: '[data-e2e="comment-icon"], [data-e2e="browse-comment-icon"]',
+      box: '[data-e2e="comment-input"] [contenteditable="true"], div[role="textbox"][contenteditable="true"]',
+      send: '[data-e2e="comment-post"]',
+    }),
+    // TikTok's puzzle stops everything until a person solves it.
+    blocked: async (page) => ((await humanCheck(page)) ? HUMAN_CHECK : ''),
   },
   usesTitle: false,
 
@@ -56,6 +68,8 @@ export default {
     await flow.sleep(1500);
 
     await closeTour(flow);
+    // A post sent while the puzzle is up is accepted and then never shown, so stop here instead.
+    if (await humanCheck(page)) throw new Error(HUMAN_CHECK);
     // TikTok's own answers to the post request, so a refusal is reported in its words.
     const answers = [];
     let acceptedId = null;

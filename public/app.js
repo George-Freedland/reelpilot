@@ -329,8 +329,12 @@ const views = {
                 <label style="max-width:230px">Warm-up length <span class="hint">minutes on the feed, 1 to 15</span>
                   <input type="number" name="warmupMinutes" min="1" max="15" step="1" value="3"></label>
                 <label class="check"><input type="checkbox" name="warmupLikes" checked> Like a few clips along the way (3 at most)</label>
+                <label style="max-width:190px">Comments <span class="hint">on other people's clips</span>
+                  <select name="warmupComments"><option value="0">None</option><option value="1">1 per account</option><option value="2">2 per account</option><option value="3">3 per account</option></select></label>
               </div>
-              <span class="muted small">Before a ticked account posts, ReelPilot opens its Reels, For You or Shorts feed in that account's own window and watches clips for this long, the way you would before posting. It never comments, follows or messages. A dry run skips it. This is automated activity on your account, which platforms restrict, so keep it short.</span>
+              <label id="comment-lines" hidden>Your comments <span class="hint">one per line; each is used once. Leave empty to have AI write one for each clip from its caption (needs your API key; not on Instagram)</span>
+                <textarea name="commentLines" rows="3" maxlength="2000" placeholder="This is so well done&#10;Okay this made my day&#10;The ending got me"></textarea></label>
+              <span class="muted small">Before a ticked account posts, ReelPilot opens its Reels, For You or Shorts feed in that account's own window and watches clips for this long, the way you would before posting. Comments are off unless you choose a number; it never follows or messages. A dry run skips all of it. This is automated activity on your account, which platforms restrict, and comments are public and carry your name: use short warm-ups and comments you would write yourself.</span>
             </div>
             <div class="row" id="picture-row" hidden>
               <img id="picture-preview" class="frame" alt="The picture that will be posted">
@@ -367,15 +371,18 @@ const views = {
         attention: ['Need attention', (p) => ATTENTION.includes(p.status)],
         published: ['Published', (p) => p.status === 'published'],
       };
+      const past = campaigns.filter((c) => c.totals.posts);
       const has = (fn) => (c) => (fn === filters.all[1] ? true : c.posts.some(fn));
-      const shown = campaigns.filter(has(filters[state.queueFilter][1]));
+      const shown = campaigns.filter(has((filters[state.queueFilter] || filters.all)[1]));
       return h`
         ${head('Campaigns', `Everything ${currentProject().name} has sent or is sending. Each campaign lists its posts, one per account.`,
           h`<button class="primary" data-act="newCampaign">New campaign</button>`)}
         <div class="stack">
-          <div class="row">${Object.entries(filters).map(([key, [label, fn]]) => h`<button class="${state.queueFilter === key ? 'primary' : ''}" data-act="queueFilter" data-key="${key}">${label} (${campaigns.filter(has(fn)).length})</button>`)}</div>
+          <div class="row">${Object.entries(filters).map(([key, [label, fn]]) => h`<button class="${state.queueFilter === key ? 'primary' : ''}" data-act="queueFilter" data-key="${key}">${label} (${campaigns.filter(has(fn)).length})</button>`)}
+            <button class="${state.queueFilter === 'history' ? 'primary' : ''}" data-act="queueFilter" data-key="history">History (${past.length})</button></div>
           ${state.queueFilter === 'all' ? draftsCard(drafts) : ''}
-          ${shown.length ? shown.map((c, i) => campaignCard(c, i))
+          ${state.queueFilter === 'history' ? historyCard(past)
+            : shown.length ? shown.map((c, i) => campaignCard(c, i))
             : h`<div class="card empty">${campaigns.length ? 'Nothing here.' : h`No campaigns yet. <a href="#/new">Start the first one</a>, or let AI write some above.`}</div>`}
         </div>`;
     },
@@ -519,7 +526,7 @@ function postTable(posts) {
     <tr><th>Where</th><th>Sent as</th><th>Status</th><th class="num">Views</th><th class="num">Likes</th><th>When</th><th></th></tr>
     ${posts.map((p) => h`<tr>
       <td><button class="link" data-act="postDetail" data-id="${p.id}">${plat(p.platform)}</button><div class="muted small">${p.account_label}</div></td>
-      <td>${KIND[p.kind] || p.kind}${p.warmup_minutes ? h`<div class="muted small">${p.warmup_done_at ? `warmed up: ${p.warmup_watched} watched${p.warmup_liked ? `, ${p.warmup_liked} liked` : ''}` : `${p.warmup_minutes} min warm-up first`}</div>` : ''}</td>
+      <td>${KIND[p.kind] || p.kind}${p.warmup_minutes ? h`<div class="muted small">${p.warmup_done_at ? `warmed up: ${p.warmup_watched} watched${p.warmup_liked ? `, ${p.warmup_liked} liked` : ''}${p.warmup_commented ? `, ${p.warmup_commented} commented` : ''}` : `${p.warmup_minutes} min warm-up first${p.warmup_comments ? `, up to ${p.warmup_comments} comment${p.warmup_comments === 1 ? '' : 's'}` : ''}`}</div>` : ''}</td>
       <td>${statusChip(p)}${p.dry_run && ACTIVE.includes(p.status) ? h` <span class="chip">dry run</span>` : ''}
         ${p.progress ? h`<div class="muted small">${p.progress}</div>` : ''}
         ${p.error && !ACTIVE.includes(p.status) ? h`<div class="muted small truncate" style="max-width:280px" title="${p.error}">${p.error}</div>` : ''}</td>
@@ -564,6 +571,39 @@ function campaignCard(c, index) {
       <button class="danger right" data-act="removeCampaign" data-id="${c.id}" data-name="${c.name}">Remove campaign</button>
     </div>
   </details>`;
+}
+
+/** Past campaigns side by side: when each went out, where, and how it did against the others. */
+function historyCard(past) {
+  if (!past.length) return h`<div class="card empty">No campaign has published a post yet. Once one has, it is listed here with its numbers.</div>`;
+  const sum = (key) => past.reduce((n, c) => n + (c.totals[key] || 0), 0);
+  const average = sum('views') / past.length;
+  const best = past.reduce((a, b) => (b.totals.views > a.totals.views ? b : a));
+  const when = (c) => c.posts.map((p) => p.finished_at).filter(Boolean).sort().pop() || c.created_at;
+  const top = (c) => c.posts.filter((p) => p.status === 'published' && p.views).sort((a, b) => b.views - a.views)[0];
+  return h`<section class="card history">
+    <div class="tiles">
+      <div class="tile"><b>${num(past.length)}</b><span class="muted">Campaigns sent</span></div>
+      <div class="tile"><b>${compact(sum('views'))}</b><span class="muted">Views</span></div>
+      <div class="tile"><b>${compact(sum('likes'))}</b><span class="muted">Likes</span></div>
+      <div class="tile"><b>${compact(Math.round(average))}</b><span class="muted">Views per campaign</span></div>
+    </div>
+    <div class="table-wrap"><table class="table">
+      <tr><th>Campaign</th><th>Sent</th><th>Where</th><th class="num">Views</th><th class="num">Likes</th><th class="num">Comments</th><th class="num">Shares</th><th>Against your average</th><th>Best on</th></tr>
+      ${past.map((c) => {
+        const ratio = average ? c.totals.views / average : 0;
+        const kinds = [...new Set(c.posts.filter((p) => p.status === 'published').map((p) => KIND[p.kind]))].join(' + ');
+        return h`<tr>
+          <td><button class="link" data-act="openCampaign" data-id="${c.id}"><b>${c.name}</b></button>${c.id === best.id && past.length > 1 ? h` <span class="chip ok">best so far</span>` : ''}<div class="muted small">${kinds}</div></td>
+          <td class="nowrap">${parseTime(when(c)).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}</td>
+          <td>${[...new Set(c.posts.filter((p) => p.status === 'published').map((p) => platform(p.platform).name))].join(', ')}</td>
+          <td class="num"><b>${num(c.totals.views)}</b></td><td class="num">${num(c.totals.likes)}</td><td class="num">${num(c.totals.comments)}</td><td class="num">${num(c.totals.shares)}</td>
+          <td>${past.length > 1 && average ? h`<span class="bar"><i style="width:${Math.min(100, Math.round((ratio / Math.max(1, best.totals.views / average)) * 100))}%"></i></span> <span class="small ${ratio >= 1 ? '' : 'muted'}">${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}×</span>` : h`<span class="muted small">–</span>`}</td>
+          <td>${top(c) ? h`${platform(top(c).platform).name} <span class="muted small">${compact(top(c).views)}</span>` : h`<span class="muted small">no numbers yet</span>`}</td></tr>`;
+      })}
+    </table></div>
+    <p class="muted small" style="margin:0">Numbers are the latest ones collected for each published post. Dry runs and posts that did not go out are left out. Click a campaign to see its posts.</p>
+  </section>`;
 }
 
 function postActions(p) {
@@ -618,7 +658,7 @@ function draftsCard(d) {
       ${postThumb(x.videoId, x.hasThumb, x.kind === 'text')}
       <div class="grow body">
         <div class="row"><b class="grow">${x.name}</b><span class="chip">${KIND[x.kind]}</span>
-          ${x.kind !== 'text' && !x.videoId ? (x.videoStatus === 'failed' ? h`<span class="chip bad">video failed</span>` : h`<span class="chip live">making the video</span>`)
+          ${x.kind !== 'text' && !x.videoId ? (x.videoStatus === 'failed' ? h`<span class="chip bad">video failed</span>` : h`<span class="chip live" title="${x.videoNote || ''}">${x.studio ? (x.videoNote || 'the generator is making the video') : 'making the video'}</span>`)
             : x.kind !== 'text' && x.scenes ? h`<span class="chip ok">new video · ${duration(x.videoSeconds)}</span>` : ''}</div>
         <div class="small">${x.accounts.map((a) => h`<span class="to">${plat(a.platform)}</span>`)}</div>
         ${x.title ? h`<div><b>${x.title}</b></div>` : ''}
@@ -680,7 +720,7 @@ function renderAuth() {
       <label>Password${login ? '' : h` <span class="hint">at least 8 characters</span>`}<input type="password" name="password" autocomplete="${login ? 'current-password' : 'new-password'}" required minlength="${login ? 1 : 8}"></label>
       <button class="primary big" style="justify-content:center">${login ? 'Sign in' : 'Create account'}</button>
     </form>
-    <p class="muted small" style="margin:0">Accounts live only in this machine's ReelPilot database. New here? <a href="/walkthrough.mp4" target="_blank" rel="noopener">Watch the 3-minute walkthrough</a>.</p>
+    <p class="muted small" style="margin:0">Accounts live only in this machine's ReelPilot database. New here? <a href="/walkthrough.mp4" target="_blank" rel="noopener">Watch the 5-minute walkthrough</a>.</p>
   </div></div>`.s;
 }
 
@@ -718,10 +758,36 @@ async function loadHomeSide() {
   return { posts: posts.posts, accounts: accounts.accounts, analytics };
 }
 
+/** The path from nothing to a first campaign, shown on Home until it has been walked. */
+function setupCard(accounts, posts) {
+  const project = currentProject();
+  const connected = accounts.filter((a) => a.status === 'connected').length;
+  const read = accounts.filter((a) => a.imported_at).length;
+  const steps = [
+    [true, 'Add your projects', `One for each brand, client or influencer you post for. You have ${state.projects.length}; this one is ${project.name}.`, '#/accounts', 'Add another'],
+    [connected > 0, `Add ${project.name}'s social accounts`, connected ? `${connected} connected.` : 'Add each account and sign in once in the window that opens.', '#/accounts', connected ? 'Add more' : 'Add accounts'],
+    [read > 0, 'Bring in the posts already there', read ? `Read in for ${read} account${read === 1 ? '' : 's'}.` : 'Tick "Include existing posts in analytics", or press "Import existing posts" next to an account, so the numbers cover everything.', '#/accounts', 'Open accounts'],
+    [posts.length > 0, 'Start a campaign', posts.length ? 'Done. Past campaigns and how they did are under Campaigns → History.' : 'Pick a video or write text, tick the accounts, choose a warm-up if you want one.', '#/new', 'New campaign'],
+  ];
+  const optional = project.generator_cmd ? null
+    : h`<div class="step"><span class="dot opt">+</span><span class="grow"><b>Optional: plug in your own video generator</b><span class="muted small">A game's recording studio or a template renderer can make this project's videos.</span></span><button class="link" data-act="renameProject" data-id="${project.id}">Project settings</button></div>`;
+  if (steps.every((s) => s[0]) && localStorage.getItem(`rp.setup.${project.id}`) === 'done') return '';
+  const allDone = steps.every((s) => s[0]);
+  return h`<div class="card setup">
+    <div class="row"><h2 class="grow">${allDone ? 'You are set up' : 'Getting set up'}</h2>${allDone ? h`<button class="link" data-act="hideSetup" data-id="${project.id}">Hide</button>` : h`<span class="muted small">${steps.filter((s) => s[0]).length} of ${steps.length}</span>`}</div>
+    ${steps.map(([done, title, detail, href, label], i) => h`<div class="step ${done ? 'done' : ''}">
+      <span class="dot">${done ? '✓' : i + 1}</span>
+      <span class="grow"><b>${title}</b><span class="muted small">${detail}</span></span>
+      <a href="${href}">${label}</a></div>`)}
+    ${optional || ''}
+  </div>`;
+}
+
 function homeSide({ posts, accounts, analytics }) {
   const active = posts.filter((p) => ACTIVE.includes(p.status)).length;
   const attention = posts.filter((p) => ATTENTION.includes(p.status)).length;
   return h`
+    ${setupCard(accounts, posts)}
     <div class="tiles two">
       <div class="card tile"><b>${num(analytics.totals.posts)}</b><span class="muted">Published</span></div>
       <div class="card tile"><b>${compact(analytics.totals.views)}</b><span class="muted">Views</span></div>
@@ -1016,6 +1082,12 @@ const actions = {
     render();
   },
   queueFilter: ({ key }) => { state.queueFilter = key; render(); },
+  hideSetup({ id }) { localStorage.setItem(`rp.setup.${id}`, 'done'); render(); },
+  openCampaign({ id }) {
+    state.queueFilter = 'all';
+    state.campOpen.set(Number(id), true);
+    render().then(() => document.querySelector(`[data-campaign="${id}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  },
   newCampaign() { state.newVideoId = null; state.fromDraft = null; location.hash = '#/new'; },
   campaignFor({ id }) { state.newVideoId = Number(id); state.fromDraft = null; location.hash = '#/new'; },
   // Fills the campaign's text from the chosen video again, replacing what was typed.
@@ -1122,8 +1194,34 @@ const actions = {
         <label>Video folder <span class="hint">where videos made for this project are saved; leave empty for the default</span>
           <input name="videoDir" value="${p.video_dir || ''}" placeholder="${p.videoFolder}" maxlength="1000"></label>
         <p class="muted small" style="margin:0">Pictures and music you put in this folder can be used in videos the assistant makes.</p>
-        <div class="row"><button class="primary">Save</button><button type="button" data-act="closeDialog">Cancel</button></div>
+        <h3 style="margin:6px 0 0">Video generator <span class="hint">optional</span></h3>
+        <p class="muted small" style="margin:0">If this project has its own way of making videos (a game with a recording studio, a template renderer), name it here and new videos for ${p.name} are made by it. Without one, ReelPilot makes text-scene videos itself. The README explains the two commands a generator answers.</p>
+        <label>Folder <span class="hint">where the generator lives, for example the project's repo</span>
+          <input name="generatorDir" value="${p.generator_dir || ''}" placeholder="~/Code/my-game" maxlength="1000"></label>
+        <label>Command <span class="hint">run in that folder; ReelPilot adds "describe" or "make"</span>
+          <input name="generatorCommand" value="${p.generator_cmd || ''}" placeholder="node scripts/make-reel.mjs" maxlength="500"></label>
+        <div class="note" id="generator-test" hidden></div>
+        <div class="row"><button class="primary">Save</button><button type="button" data-act="testGenerator" data-id="${id}">Save and test the generator</button><button type="button" data-act="closeDialog">Cancel</button></div>
       </form>`);
+  },
+  // Saves what is typed and asks the generator what it makes, which shows whether it runs.
+  async testGenerator({ id }, el) {
+    const form = el.closest('form');
+    const out = form.querySelector('#generator-test');
+    out.hidden = false;
+    out.className = 'note';
+    out.textContent = 'Asking the generator what it makes…';
+    try {
+      await api('PATCH', `/projects/${id}`, Object.fromEntries(new FormData(form)));
+      await loadProjects();
+      const { generator, error } = await api('GET', `/projects/${id}/generator`);
+      if (error) throw new Error(error);
+      out.className = 'note ok';
+      out.textContent = generator ? `It works: ${generator.name}. ${generator.about}` : 'Saved. This project has no generator.';
+    } catch (err) {
+      out.className = 'note warn';
+      out.textContent = err.message;
+    }
   },
   async deleteProject({ id, name }) {
     if (!confirm(`Delete the project "${name}"? Its accounts' saved sign-ins, its video list and its post history in ReelPilot are deleted. Nothing is deleted on any platform, and video files imported from folders stay where they are.`)) return;
@@ -1296,7 +1394,7 @@ const submits = {
     await api('POST', `/projects/${form.dataset.project}/accounts`, { ...data, label, importExisting: !!data.importExisting });
     render();
   },
-  async saveProject(data, form) { await api('PATCH', `/projects/${form.dataset.id}`, data); dialog.close(); render(); },
+  async saveProject(data, form) { await api('PATCH', `/projects/${form.dataset.id}`, data); await loadProjects(); dialog.close(); render(); },
   async saveAccount(data, form) { await api('PATCH', `/accounts/${form.dataset.id}`, data); dialog.close(); render(); },
   async importFolder(data, form) {
     const button = $('button', form);
@@ -1333,6 +1431,8 @@ const submits = {
       targets,
       warmupMinutes: targets.some((t) => t.warmup) ? Number(data.warmupMinutes) || 3 : 0,
       warmupLikes: !!data.warmupLikes,
+      warmupComments: targets.some((t) => t.warmup) ? Number(data.warmupComments) || 0 : 0,
+      commentLines: data.commentLines || '',
       dryRun: !!data.dryRun,
       scheduledAt: data.scheduledAt ? new Date(data.scheduledAt).toISOString() : null,
       draftId: state.fromDraft?.id || null,
@@ -1497,7 +1597,9 @@ const changes = {
     const total = Object.values(sent).reduce((n, v) => n + v, 0);
     const parts = Object.entries(sent).map(([k, n]) => `${KIND[k]} to ${n} account${n === 1 ? '' : 's'}`);
     $('#warmup-row').hidden = !warming;
-    if (warming) parts.push(`${Number(field('warmupMinutes').value) || 3} min warm-up on ${warming}`);
+    const comments = warming ? Number(field('warmupComments').value) || 0 : 0;
+    $('#comment-lines').hidden = !comments;
+    if (warming) parts.push(`${Number(field('warmupMinutes').value) || 3} min warm-up on ${warming}${comments ? ` with up to ${comments} comment${comments === 1 ? '' : 's'} each` : ''}`);
     $('#compose-summary').textContent = total ? parts.join(' · ') : 'Pick at least one account.';
     const go = $('#compose-go');
     go.disabled = !total;

@@ -9,6 +9,7 @@ import * as llm from './llm.js';
 import { platforms } from './platforms/index.js';
 import { normalizeStyle, ANIMATIONS, FONTS, FORMATS } from './studio/render.js';
 import { createCampaign, planCampaign, makeVideo, savedStyle, videoFolder, KIND_NAMES } from './library.js';
+import { describeGenerator, generatorOf } from './generator.js';
 import { currentSuggestions } from './insights.js';
 
 // The assistant on the Home page: a chat that works inside one project. It can
@@ -76,8 +77,9 @@ export const TOOLS = [
         scenes: { type: 'array', items: scene },
         style,
         audio: { type: 'string', description: 'File name of a music track in the project\'s video folder (mp3, m4a, wav). Optional; the video is silent without it.' },
+        studio: { type: 'object', description: 'Only for a project whose get_project result has videoGenerator: what that generator should make, written as its `input` says. When given, the video is made by the generator and scenes, format, style and audio are ignored.' },
       },
-      required: ['title', 'scenes'],
+      required: ['title'],
     },
   },
   {
@@ -148,7 +150,7 @@ This chat belongs to one project: "${project.name}". Everything you make is save
 
 What your tools do:
 - get_project, list_videos, get_queue and get_analytics read the project. Account ids, video ids and file names come from these; read before you use one.
-- create_video renders a storyboard of text scenes into an MP4 in the project's video folder and adds it to the library. Pictures and music can be used when the person has put the files in that folder.
+- create_video renders a storyboard of text scenes into an MP4 in the project's video folder and adds it to the library. Pictures and music can be used when the person has put the files in that folder. If get_project shows a videoGenerator, the project has its own way of making videos: use it by passing studio (written as videoGenerator.input says) unless the person asks for a plain text video.
 - update_video_text and save_style change saved text and the project's default look.
 - start_campaign posts on the person's real accounts: a video, a picture taken from a video, or text only. The app shows them an approve or decline card, so call the tool when they have asked for it rather than asking again in text. A dry run needs no approval and is the safe way to check a platform still works.
 
@@ -400,8 +402,10 @@ const accountLine = (a) => ({
 });
 
 const TOOL_RUNNERS = {
-  get_project(chat) {
+  async get_project(chat) {
     const project = projectOf(chat);
+    // The project's own generator, when it has one: new videos should be asked of it.
+    const videoGenerator = generatorOf(project) ? await describeGenerator(project).catch((err) => ({ error: err.message })) : undefined;
     const dir = videoFolder(project);
     const files = fs.readdirSync(dir).filter((f) => /\.(png|jpe?g|webp|gif|mp3|m4a|wav|aac|ogg)$/i.test(f)).slice(0, 60);
     return {
@@ -412,6 +416,7 @@ const TOOL_RUNNERS = {
       videoFolder: dir,
       picturesAndMusicInFolder: files,
       savedLook: savedStyle(project),
+      ...(videoGenerator ? { videoGenerator } : {}),
     };
   },
 
@@ -430,13 +435,15 @@ const TOOL_RUNNERS = {
   },
 
   async create_video(chat, input, { id, signal }) {
-    const { video, file, storyboard } = await makeVideo(projectOf(chat), input, {
+    const { video, file, storyboard, studio } = await makeVideo(projectOf(chat), input, {
       signal,
+      onNote: (line) => notify(chat, { toolId: id, note: line }),
       onProgress: (fraction) => {
         progress.set(id, fraction);
         notify(chat, { toolId: id, progress: fraction });
       },
     });
+    if (studio) return { videoId: video.id, title: video.title, file, seconds: Math.round((video.duration || 0) * 10) / 10, madeBy: 'the project\'s video generator' };
     return { videoId: video.id, title: video.title, file, seconds: Math.round(storyboard.duration * 10) / 10, scenes: storyboard.scenes.length, format: storyboard.format };
   },
 

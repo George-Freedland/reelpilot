@@ -309,6 +309,11 @@ CREATE TABLE IF NOT EXISTS suggestions (
 
 // Posts that were already on an account before ReelPilot: they sit in one hidden
 // "earlier posts" campaign per account, so their numbers are collected like any other post.
+addColumn('posts', 'warmup_comments', 'INTEGER NOT NULL DEFAULT 0');   // how many comments the warm-up may leave
+addColumn('posts', 'warmup_commented', 'INTEGER NOT NULL DEFAULT 0');  // how many it left
+addColumn('campaigns', 'comment_lines', 'TEXT');                       // the person's own comments, one per line
+addColumn('projects', 'generator_dir', 'TEXT');                        // folder of the project's own video generator
+addColumn('projects', 'generator_cmd', 'TEXT');                        // the command that runs it there
 addColumn('campaigns', 'imported', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('campaigns', 'account_id', 'INTEGER');
 addColumn('accounts', 'import_existing', 'INTEGER NOT NULL DEFAULT 0');   // read them in once the account is connected
@@ -334,6 +339,7 @@ CREATE TABLE IF NOT EXISTS drafts (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS drafts_project ON drafts(project_id);`);
+addColumn('drafts', 'studio', 'TEXT');                                 // JSON: what the generator is asked to make
 // A video that was being made for a draft when the server stopped is made again on request.
 db.prepare(`UPDATE drafts SET video_status = 'failed', video_error = 'The server stopped while this video was being made.' WHERE video_status IN ('waiting', 'rendering')`).run();
 

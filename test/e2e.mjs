@@ -243,6 +243,31 @@ try {
   assert.equal((await finished(cold.postIds[0])).warmup_minutes, 0, 'an account left unticked is not warmed up');
   step(`a campaign can warm up on the feed before posting (${warmPost.warmup_watched} clips watched, ${warmPost.warmup_liked} liked)`);
 
+  // --- comments during the warm-up are opt-in ------------------------------------------------
+  const feedComments = async () => (await (await fetch(`${BASE}/sandbox/feed/comments`, { headers: { Cookie: 'sandbox_session=e2e_tester' } })).json()).comments;
+  assert.equal(warmPost.warmup_comments, 0, 'no comments unless asked for');
+  assert.equal((await feedComments()).length, 0);
+  const ownLines = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    name: 'Warm with my own comments', videoId: first.id, warmupMinutes: 0.07, warmupLikes: 0, warmupComments: 9, commentLines: 'Nice one\n\nNice one\nLove this',
+    targets: [{ accountId: account.id, kind: 'video', warmup: true }],
+  });
+  const ownPost = await finished(ownLines.postIds[0]);
+  assert.equal(ownPost.status, 'published', ownPost.error);
+  assert.equal(ownPost.warmup_comments, 3, 'at most three comments per warm-up');
+  assert.ok(ownPost.warmup_commented >= 1 && ownPost.warmup_commented <= 2, `own lines are used once each (${ownPost.warmup_commented})`);
+  const left = await feedComments();
+  assert.equal(left.length, ownPost.warmup_commented);
+  assert.ok(left.every((c) => ['Nice one', 'Love this'].includes(c.text)) && new Set(left.map((c) => c.text)).size === left.length, JSON.stringify(left));
+  assert.ok((await call('GET', `/api/posts/${ownPost.id}`)).logs.some((l) => /^Commented/.test(l.message)), 'each comment is written to the post log');
+  const written = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    name: 'Warm with written comments', videoId: first.id, warmupMinutes: 0.05, warmupLikes: 0, warmupComments: 1, targets: [{ accountId: account.id, kind: 'video', warmup: true }],
+  });
+  const writtenPost = await finished(written.postIds[0]);
+  assert.equal(writtenPost.warmup_commented, 1);
+  const aiComment = (await feedComments()).at(-1);
+  assert.equal(aiComment.text, `Love this one: ${aiComment.clip}`, 'with no lines given, a comment is written from the clip\'s caption');
+  step(`a warm-up can leave comments: your own lines, or one written for the clip (${left.length + 1} left on the test feed)`);
+
   // --- dry run -----------------------------------------------------------------------
   const dry = await call('POST', `/api/projects/${project.id}/campaigns`, { videoId: first.id, accountIds: [account.id], dryRun: true });
   const dryPost = await waitFor('the dry run', async () => {
@@ -361,6 +386,38 @@ try {
   assert.equal((await call('GET', `/api/projects/${project.id}/drafts`)).drafts.length, 3, 'a launched draft leaves the list');
   assert.equal((await call('DELETE', `/api/projects/${project.id}/drafts`)).removed, 3);
   step('AI-written draft campaigns: 5 drafts from the analytics, a video made for one, launched with one click');
+
+  // --- a project's own video generator -----------------------------------------------------
+  await assert.rejects(call('PATCH', `/api/projects/${project.id}`, { generatorDir: '/no/such/folder', generatorCommand: 'node make-video.mjs' }), /does not exist/);
+  await assert.rejects(call('PATCH', `/api/projects/${project.id}`, { generatorDir: path.join(ROOT, 'examples/generator'), generatorCommand: '' }), /command/);
+  await call('PATCH', `/api/projects/${project.id}`, { generatorDir: path.join(ROOT, 'examples/generator'), generatorCommand: 'node make-video.mjs' });
+  const described = await call('GET', `/api/projects/${project.id}/generator`);
+  assert.equal(described.generator.name, 'Colour cards');
+  assert.deepEqual(described.generator.colours, ['night', 'forest', 'sunset']);
+  await call('POST', `/api/projects/${project.id}/drafts/generate`, { count: 1 });
+  const fromGenerator = await waitFor('the generator\'s video', async () => {
+    const d = await call('GET', `/api/projects/${project.id}/drafts`);
+    if (d.error) throw new Error(`drafts failed: ${d.error}`);
+    return !d.writing && d.drafts.length === 1 && (d.drafts[0].ready || d.drafts[0].videoStatus === 'failed') && d.drafts[0];
+  }, 120000);
+  assert.ok(fromGenerator.ready, fromGenerator.waitingOn);
+  assert.ok(fromGenerator.studio, 'the draft\'s video was asked of the generator');
+  assert.ok(Math.abs(fromGenerator.videoSeconds - 3) < 0.5, `the generator made the 3-second card it was asked for (${fromGenerator.videoSeconds})`);
+  const cardRun = await call('POST', `/api/drafts/${fromGenerator.id}/launch`, { dryRun: true });
+  assert.equal((await finished(cardRun.postIds[0])).status, 'dry_run_ok');
+  await call('PATCH', `/api/projects/${project.id}`, { generatorDir: path.join(ROOT, 'examples/generator'), generatorCommand: 'node no-such-file.mjs' });
+  assert.match((await call('GET', `/api/projects/${project.id}/generator`)).error, /generator failed/i);
+  await call('PATCH', `/api/projects/${project.id}`, { generatorDir: '', generatorCommand: '' });
+  assert.equal((await call('GET', `/api/projects/${project.id}/generator`)).generator, null);
+  step('a project can make its videos with its own generator: described, asked for a video, used in a draft');
+
+  // --- campaign history ----------------------------------------------------------------------
+  const history = (await call('GET', `/api/projects/${project.id}/campaigns`)).campaigns.filter((c) => c.totals.posts);
+  assert.ok(history.length >= 6, 'every campaign that published is in the history');
+  assert.ok(history.every((c) => ['views', 'likes', 'comments', 'shares'].every((k) => Number.isFinite(c.totals[k]))));
+  assert.ok(history.some((c) => c.totals.views > 0));
+  assert.ok(!history.some((c) => c.posts.every((p) => p.status === 'dry_run_ok')), 'dry runs are not history');
+  step(`past campaigns are listed with their totals (${history.length} campaigns, ${history.reduce((n, c) => n + c.totals.views, 0)} views)`);
 
   // --- signed-out account ---------------------------------------------------------------
   fs.rmSync(profile, { recursive: true, force: true });

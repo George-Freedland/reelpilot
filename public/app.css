@@ -267,3 +267,20 @@ label.inline select { width: auto; }
 .drafts .draft .to { display: inline-block; margin-right: 12px; }
 .drafts .draft .thumb { width: 54px; height: 80px; }
 @media (max-width: 640px) { .drafts .draft .thumb { display: none; } }
+
+/* Setup steps on Home */
+.setup .step { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); }
+.setup .step .grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.setup .step .dot { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--accent-soft); color: var(--muted); }
+.setup .step.done .dot { background: var(--ok-soft); color: var(--ok); }
+.setup .step .dot.opt { background: transparent; border: 1px dashed var(--line); }
+.setup .step a, .setup .step button.link { flex: none; white-space: nowrap; font-size: 13px; }
+
+/* Campaign history */
+.history .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.history .tile { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.history .tile b { font-size: 20px; }
+.history .bar { display: inline-block; width: 70px; height: 6px; border-radius: 3px; background: var(--line); vertical-align: middle; overflow: hidden; }
+.history .bar i { display: block; height: 100%; background: var(--accent); }
+@media (max-width: 700px) { .history .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.note.ok { border-color: var(--ok); }

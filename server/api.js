@@ -18,6 +18,7 @@ import * as assistant from './assistant.js';
 import { addVideo, createCampaign, defaultPictureAt, expandHome, videoFolderPath } from './library.js';
 import { currentSuggestions } from './insights.js';
 import * as drafts from './drafts.js';
+import { checkGenerator, describeGenerator, generatorOf } from './generator.js';
 
 export const api = express.Router();
 api.use(requireUser);
@@ -92,8 +93,24 @@ api.patch('/projects/:projectId', (req, res) => {
       }
     }
   }
-  run('UPDATE projects SET name = ?, color = ?, video_dir = ? WHERE id = ?', name, color, videoDir, p.id);
+  // The project's own video generator: a command in a folder. Both empty removes it.
+  let gen = { dir: p.generator_dir, command: p.generator_cmd };
+  if (req.body.generatorDir !== undefined || req.body.generatorCommand !== undefined) {
+    gen = checkGenerator({ dir: req.body.generatorDir ?? p.generator_dir, command: req.body.generatorCommand ?? p.generator_cmd });
+  }
+  run('UPDATE projects SET name = ?, color = ?, video_dir = ?, generator_dir = ?, generator_cmd = ? WHERE id = ?', name, color, videoDir, gen.dir, gen.command, p.id);
   res.json({ project: get('SELECT * FROM projects WHERE id = ?', p.id) });
+});
+
+// Asks the project's generator what it makes, which also shows whether it runs.
+api.get('/projects/:projectId/generator', async (req, res) => {
+  const p = project(req);
+  if (!generatorOf(p)) return res.json({ generator: null });
+  try {
+    res.json({ generator: await describeGenerator(p, { fresh: true }) });
+  } catch (err) {
+    res.json({ generator: null, error: err.message });
+  }
 });
 
 api.delete('/projects/:projectId', (req, res) => {
@@ -408,7 +425,7 @@ api.post('/projects/:projectId/campaigns', async (req, res) => {
   const out = await createCampaign(p, {
     name: b.name, videoId: b.videoId, title: b.title, description: b.description, hashtags: b.hashtags, pictureAt: b.pictureAt,
     targets: b.targets, accountIds: b.accountIds, kind: b.kind, dryRun: b.dryRun, scheduledAt: b.scheduledAt,
-    warmupMinutes: b.warmupMinutes, warmupLikes: b.warmupLikes,
+    warmupMinutes: b.warmupMinutes, warmupLikes: b.warmupLikes, warmupComments: b.warmupComments, commentLines: b.commentLines,
   });
   // Started from a draft that was opened in the form: the draft has done its job.
   if (b.draftId && get('SELECT 1 FROM drafts WHERE id = ? AND project_id = ?', Number(b.draftId), p.id)) {

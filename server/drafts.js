@@ -5,6 +5,7 @@ import { platforms } from './platforms/index.js';
 import * as llm from './llm.js';
 import { gather, factsFor } from './insights.js';
 import { createCampaign, makeVideo } from './library.js';
+import { describeGenerator, generatorOf } from './generator.js';
 
 // Draft campaigns: written by the model from the project's analytics, kept until
 // the person launches or removes them. A draft is everything a campaign needs
@@ -16,6 +17,7 @@ const KIND = { video: 'video', picture: 'image', text: 'text' };
 
 const writing = new Map();   // projectId -> what is happening, in words
 const failures = new Map();  // projectId -> why the last attempt wrote nothing
+const notes = new Map();     // draftId -> what the generator last said while making its video
 const str = (v, max) => String(v ?? '').replace(/\r/g, '').trim().slice(0, max);
 const owner = (projectId) => get('SELECT user_id FROM projects WHERE id = ?', projectId)?.user_id;
 const changed = (projectId) => emit(owner(projectId), 'changed', { kind: 'draft', id: 0 });
@@ -42,6 +44,7 @@ function publicDraft(d) {
     id: d.id, name: d.name, why: d.why, kind: d.kind, title: d.title, description: d.description, hashtags: d.hashtags,
     videoId: video?.id ?? null, hasThumb: !!video?.has_thumb, videoSeconds: video?.duration ?? null,
     videoStatus: needsVideo && !video ? d.video_status : '', scenes: d.storyboard ? JSON.parse(d.storyboard).scenes.length : 0,
+    studio: !!d.studio, videoNote: needsVideo && !video ? notes.get(d.id) || '' : '',
     accounts, ready: !waitingOn, waitingOn, createdAt: d.created_at,
   };
 }
@@ -50,8 +53,18 @@ export const draftsOf = (projectId) => all('SELECT * FROM drafts WHERE project_i
 export const draftState = (projectId) => ({ writing: writing.get(projectId) || null, error: failures.get(projectId) || null });
 
 /** Turns one idea from the model into a draft row, or null when no connected account can take it. */
-export function shapeDraft(idea, accounts, videos, usedVideos = new Set()) {
+export function shapeDraft(idea, accounts, videos, usedVideos = new Set(), { generator = false } = {}) {
   let kind = KIND[idea?.format] || 'video';
+  // What the project's own generator is asked to make: a JSON object, sent by the model as text.
+  let studio = null;
+  if (generator && idea?.studio) {
+    try {
+      const parsed = typeof idea.studio === 'string' ? JSON.parse(idea.studio) : idea.studio;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length) studio = parsed;
+    } catch {
+      // Not JSON: the scenes, if any, are used instead.
+    }
+  }
   const scenes = (Array.isArray(idea?.scenes) ? idea.scenes : [])
     .map((s) => ({
       kicker: str(s?.kicker, 44), headline: str(s?.headline, 140), body: str(s?.body, 240),
@@ -61,7 +74,8 @@ export function shapeDraft(idea, accounts, videos, usedVideos = new Set()) {
     .filter((s) => s.headline).slice(0, 8);
   let video = kind !== 'text' && idea?.videoId != null ? videos.find((v) => v.id === Number(idea.videoId) && !usedVideos.has(v.id)) || null : null;
   // A video or picture with neither a library video nor scenes has nothing to show: it goes out as text.
-  if (kind !== 'text' && !video && !scenes.length) kind = 'text';
+  if (kind !== 'text' && !video && !scenes.length && !studio) kind = 'text';
+  if (kind === 'text' || video) studio = null;
   if (kind === 'text') video = null;
 
   const takes = (a) => (platforms[a.platform]?.kinds || ['video']).includes(kind);
@@ -80,7 +94,8 @@ export function shapeDraft(idea, accounts, videos, usedVideos = new Set()) {
     title, description,
     hashtags: str(idea?.hashtags, 1000),
     accountIds: targets.map((a) => a.id),
-    storyboard: kind !== 'text' && !video ? { scenes } : null,
+    storyboard: kind !== 'text' && !video && !studio ? { scenes } : null,
+    studio,
   };
 }
 
@@ -103,8 +118,18 @@ export function generateDrafts(project, count) {
       `SELECT v.*, (SELECT COUNT(*) FROM posts x WHERE x.video_id = v.id AND x.status = 'published') AS published
        FROM videos v WHERE v.project_id = ? ORDER BY v.id DESC LIMIT 40`, project.id,
     );
+    // A project with its own generator says what it can make, and new videos are asked of it.
+    let generator = null;
+    if (generatorOf(project)) {
+      writing.set(project.id, 'Asking the video generator what it can make');
+      changed(project.id);
+      generator = await describeGenerator(project).catch((err) => {
+        throw new Error(`${err.message} Check the generator in the project's settings.`);
+      });
+    }
     const facts = {
       ...factsFor(project, gather(project.id)),
+      ...(generator ? { videoGenerator: generator } : {}),
       connectedAccounts: undefined,
       accounts: accounts.map((a) => ({ platform: a.platform, name: platforms[a.platform].name, takes: (platforms[a.platform].kinds || ['video']).map((k) => ({ video: 'video', image: 'picture', text: 'text' }[k])) })),
       libraryVideos: videos.map((v) => ({ videoId: v.id, title: v.title, text: str(v.description, 300), hashtags: v.hashtags, seconds: v.duration ? Math.round(v.duration) : null, timesPosted: v.published })),
@@ -117,16 +142,16 @@ export function generateDrafts(project, count) {
     const used = new Set();
     let saved = 0;
     for (const idea of ideas.slice(0, count)) {
-      const d = shapeDraft(idea, accounts, videos, used);
+      const d = shapeDraft(idea, accounts, videos, used, { generator: !!generator });
       if (!d) continue;
       const { lastInsertRowid } = run(
-        `INSERT INTO drafts (project_id, name, why, kind, video_id, title, description, hashtags, account_ids, storyboard, video_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO drafts (project_id, name, why, kind, video_id, title, description, hashtags, account_ids, storyboard, studio, video_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project.id, d.name, d.why, d.kind, d.videoId, d.title, d.description, d.hashtags, JSON.stringify(d.accountIds),
-        d.storyboard ? JSON.stringify(d.storyboard) : null, d.storyboard ? 'waiting' : '',
+        d.storyboard ? JSON.stringify(d.storyboard) : null, d.studio ? JSON.stringify(d.studio) : null, d.storyboard || d.studio ? 'waiting' : '',
       );
       saved += 1;
-      if (d.storyboard) queueVideo(Number(lastInsertRowid));
+      if (d.storyboard || d.studio) queueVideo(Number(lastInsertRowid));
     }
     if (!saved) failures.set(project.id, 'The model wrote nothing that fits your connected accounts. Try again.');
   })()
@@ -148,23 +173,30 @@ function queueVideo(draftId) {
 
 async function renderFor(draftId) {
   const d = get('SELECT * FROM drafts WHERE id = ?', draftId);
-  if (!d || d.video_status !== 'waiting' || !d.storyboard) return;
+  if (!d || d.video_status !== 'waiting' || (!d.storyboard && !d.studio)) return;
   const project = get('SELECT * FROM projects WHERE id = ?', d.project_id);
   run(`UPDATE drafts SET video_status = 'rendering', video_error = NULL WHERE id = ?`, d.id);
   changed(d.project_id);
   try {
-    const { video } = await makeVideo(project, { title: d.title || d.name, description: d.description, hashtags: d.hashtags, ...JSON.parse(d.storyboard) });
+    const source = d.studio ? { studio: JSON.parse(d.studio) } : JSON.parse(d.storyboard);
+    const { video } = await makeVideo(project, { title: d.title || d.name, description: d.description, hashtags: d.hashtags, ...source }, {
+      onNote: (line) => {
+        notes.set(d.id, line);
+        changed(d.project_id);
+      },
+    });
     // The draft may have been removed while its video was made; the video stays in the library either way.
     run(`UPDATE drafts SET video_id = ?, video_status = 'ready' WHERE id = ?`, video.id, d.id);
   } catch (err) {
     run(`UPDATE drafts SET video_status = 'failed', video_error = ? WHERE id = ?`, String(err.message || err).split('\n')[0].slice(0, 300), d.id);
   }
+  notes.delete(d.id);
   changed(d.project_id);
 }
 
 /** Makes the draft's video again after a failure. */
 export function retryVideo(draft) {
-  if (!draft.storyboard || draft.video_id) throw bad('This draft has no video to make.');
+  if ((!draft.storyboard && !draft.studio) || draft.video_id) throw bad('This draft has no video to make.');
   if (draft.video_status === 'waiting' || draft.video_status === 'rendering') return;
   run(`UPDATE drafts SET video_status = 'waiting', video_error = NULL WHERE id = ?`, draft.id);
   queueVideo(draft.id);

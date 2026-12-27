@@ -141,11 +141,24 @@ sandboxSite.get('/p/:id', (req, res) => {
     <p data-test="stats"><b>${statLine(stats(post))}</b></p></div>`, me(req)));
 });
 
+// Comments left on the pretend feed, kept only while the app runs.
+const feedComments = [];
+sandboxSite.post('/feed/comments', (req, res) => {
+  const text = String(req.body?.text || '').slice(0, 300);
+  if (!me(req) || !text) return res.status(400).json({ error: 'Sign in and write something.' });
+  feedComments.push({ handle: me(req), reel: String(req.body.reel ?? ''), clip: String(req.body.clip || '').slice(0, 200), text });
+  if (feedComments.length > 500) feedComments.shift();
+  res.json({ ok: true });
+});
+sandboxSite.get('/feed/comments', (req, res) => res.json({ comments: feedComments.filter((c) => c.handle === me(req)) }));
+
 sandboxSite.get('/feed', (req, res) => {
   const names = ['latte art in 20 seconds', 'my desk setup', 'three chords, one song', 'sunrise run', 'how I plan a week', 'tiny apartment tour', 'the fastest pasta', 'studio day', 'street food crawl', 'one-minute stretch'];
   const reels = Array.from({ length: 40 }, (_, i) => `<div class="card reel" data-reel="${i}">
       <h3>${names[i % names.length]}</h3><p class="muted">@creator${i + 1}</p>
-      <div><button type="button" data-test="like">Like</button></div></div>`).join('');
+      <div><button type="button" data-test="like">Like</button>
+        <input data-test="comment-box" placeholder="Add a comment" maxlength="300"><button type="button" data-test="comment-send">Post</button></div>
+      <div class="muted" data-test="comments"></div></div>`).join('');
   res.send(page('Feed', `<div id="feed">${reels}</div>
     <script>
       let at = 0;
@@ -158,6 +171,18 @@ sandboxSite.get('/feed', (req, res) => {
       });
       document.getElementById('feed').onclick = (e) => {
         if (e.target.dataset.test === 'like') { e.target.classList.toggle('on'); e.target.textContent = e.target.classList.contains('on') ? 'Liked' : 'Like'; }
+        if (e.target.dataset.test === 'comment-send') send(e.target.closest('.reel'));
       };
+      document.getElementById('feed').onkeydown = (e) => {
+        if (e.key === 'Enter' && e.target.dataset.test === 'comment-box') send(e.target.closest('.reel'));
+      };
+      function send(reel) {
+        const box = reel.querySelector('[data-test="comment-box"]');
+        const text = box.value.trim();
+        if (!text) return;
+        box.value = '';
+        reel.querySelector('[data-test="comments"]').append(text, document.createElement('br'));
+        fetch('/sandbox/feed/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reel: reel.dataset.reel, clip: reel.querySelector('h3').textContent, text }) });
+      }
     </script>`, me(req)));
 });

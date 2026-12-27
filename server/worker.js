@@ -8,6 +8,7 @@ import { withBrowser, closeBrowser, removeProfile } from './browser/manager.js';
 import { Flow } from './browser/flow.js';
 import { platforms, isSignedIn } from './platforms/index.js';
 import { clean, hasAnyMetric } from './platforms/util.js';
+import * as llm from './llm.js';
 import { makeSelectorHelper, extractMetrics } from './llm.js';
 import { refreshSuggestions } from './insights.js';
 
@@ -210,14 +211,15 @@ export function importExisting(account, { limit = IMPORT_LIMIT } = {}) {
 // Feed warm-up
 // ---------------------------------------------------------------------------
 
-export const WARMUP_LIMITS = { minutes: 15, likes: 5 };
+export const WARMUP_LIMITS = { minutes: 15, likes: 5, comments: 3 };
 
 /**
  * Watches the platform's short-video feed the way a person would before
- * posting: stay on a clip, sometimes like it, move to the next one. It never
- * comments, follows or messages.
+ * posting: stay on a clip, sometimes like it, move to the next one. When the
+ * campaign asks for comments it also leaves a few, spread over the warm-up, each
+ * one a line the person wrote or one written for that clip. It never follows or messages.
  */
-async function browseFeed(page, platform, { minutes, maxLikes }, onTick, shouldStop) {
+async function browseFeed(page, platform, { minutes, maxLikes, maxComments = 0, commentFor, onComment }, onTick, shouldStop) {
   const feed = platform.feed;
   const [minDwell, maxDwell] = platform.id === 'sandbox' ? [250, 600] : [4000, 17000];
   await page.goto(feed.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -225,18 +227,33 @@ async function browseFeed(page, platform, { minutes, maxLikes }, onTick, shouldS
   const end = Date.now() + minutes * 60e3;
   let watched = 0;
   let liked = 0;
+  let commented = 0;
+  let blocked = '';
   while (Date.now() < end && !shouldStop()) {
     await sleep(Math.min(rand(minDwell, maxDwell), Math.max(0, end - Date.now())));
     if (shouldStop()) break;
+    // A platform that asks for a person (a puzzle, a check) ends the warm-up; nothing is clicked past it.
+    blocked = feed.blocked ? await Promise.resolve(feed.blocked(page)).catch(() => '') : '';
+    if (blocked) break;
     watched += 1;
     if (liked < maxLikes && Math.random() < 0.25) {
       if (await Promise.resolve(feed.like(page)).catch(() => false)) liked += 1;
       await sleep(rand(300, 900));
     }
+    // At most one comment every third clip, so they are spread out.
+    if (commented < maxComments && feed.comment && commentFor && watched % 3 === 2) {
+      const about = feed.caption ? await Promise.resolve(feed.caption(page)).catch(() => '') : '';
+      const text = await commentFor(about).catch(() => '');
+      if (text && await Promise.resolve(feed.comment(page, text)).catch(() => false)) {
+        commented += 1;
+        onComment?.(text, about);
+      }
+      await sleep(rand(500, 1200));
+    }
     await Promise.resolve(feed.next(page)).catch(() => {});
-    onTick({ watched, liked, left: Math.max(0, end - Date.now()) });
+    onTick({ watched, liked, commented, left: Math.max(0, end - Date.now()) });
   }
-  return { watched, liked };
+  return { watched, liked, commented, blocked };
 }
 
 // ---------------------------------------------------------------------------
@@ -296,15 +313,35 @@ async function runPost(post) {
         if (post.warmup_minutes > 0 && platform.feed && !post.dry_run && Date.now() - warmedAt > 30 * 60e3) {
           log(`Warming up on the ${platform.feed.name} for ${post.warmup_minutes} min.`);
           progress(`Warming up on the ${platform.feed.name}`);
-          const done = await browseFeed(page, platform, { minutes: post.warmup_minutes, maxLikes: post.warmup_likes },
-            ({ watched, liked, left }) => {
-              run('UPDATE posts SET warmup_watched = ?, warmup_liked = ? WHERE id = ?', watched, liked, post.id);
-              progress(`Warming up on the ${platform.feed.name}: ${watched} watched${liked ? `, ${liked} liked` : ''}, ${Math.ceil(left / 60e3)} min left`);
+          // Comments are opt-in per campaign: the person's own lines first, otherwise one written for the clip.
+          const wantComments = platform.feed.comment ? post.warmup_comments : 0;
+          const lines = String(get('SELECT comment_lines FROM campaigns WHERE id = ?', post.campaign_id)?.comment_lines || '').split('\n').map((l) => l.trim()).filter(Boolean);
+          const brand = get('SELECT name FROM projects WHERE id = ?', post.project_id)?.name || '';
+          let saidWhy = false;
+          const commentFor = async (about) => {
+            if (lines.length) return lines.splice(Math.floor(Math.random() * lines.length), 1)[0];
+            if (!about) return '';
+            try {
+              return await llm.writeComment(post.user_id, { platform: platform.name, clip: about, brand });
+            } catch (err) {
+              if (!saidWhy) log(`No comment was written: ${llm.describe(err)}`, 'warn');
+              saidWhy = true;
+              return '';
+            }
+          };
+          const done = await browseFeed(page, platform, {
+            minutes: post.warmup_minutes, maxLikes: post.warmup_likes, maxComments: wantComments, commentFor,
+            onComment: (text, about) => log(`Commented${about ? ` on "${about.slice(0, 70)}"` : ''}: ${text}`),
+          },
+            ({ watched, liked, commented, left }) => {
+              run('UPDATE posts SET warmup_watched = ?, warmup_liked = ?, warmup_commented = ? WHERE id = ?', watched, liked, commented, post.id);
+              progress(`Warming up on the ${platform.feed.name}: ${watched} watched${liked ? `, ${liked} liked` : ''}${commented ? `, ${commented} commented` : ''}, ${Math.ceil(left / 60e3)} min left`);
             },
             () => state.cancel || session.closed);
           if (state.cancel) throw new Canceled();
-          run('UPDATE posts SET warmup_watched = ?, warmup_liked = ?, warmup_done_at = ? WHERE id = ?', done.watched, done.liked, now(), post.id);
-          log(`Warm-up done: watched ${done.watched}, liked ${done.liked}.`);
+          run('UPDATE posts SET warmup_watched = ?, warmup_liked = ?, warmup_commented = ?, warmup_done_at = ? WHERE id = ?', done.watched, done.liked, done.commented, now(), post.id);
+          if (done.blocked) log(`The warm-up stopped early. ${done.blocked}`, 'warn');
+          log(`Warm-up done: watched ${done.watched}, liked ${done.liked}${wantComments ? `, commented ${done.commented}` : ''}.`);
         } else if (post.warmup_minutes > 0 && platform.feed && post.dry_run) {
           log('Dry run: the warm-up is skipped. It runs when the post goes out for real.');
         }

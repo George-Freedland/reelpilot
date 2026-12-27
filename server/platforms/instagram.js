@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
+import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport, commentOnClip, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
   id: 'instagram',
@@ -17,6 +17,12 @@ export default {
     url: 'https://www.instagram.com/reels/',
     next: (page) => page.keyboard.press('ArrowDown'),
     like: (page) => clickInViewport(page, 'svg[aria-label="Like"]'),
+    // The Reels feed does not show a clip's caption as text, so comments here come from your own lines.
+    comment: (page, text) => commentOnClip(page, text, {
+      open: 'svg[aria-label="Comment"]',
+      box: 'input[placeholder^="Add a comment" i], textarea[placeholder^="Add a comment" i], [aria-label^="Add a comment" i]',
+      close: 'svg[aria-label="Close"]',
+    }),
   },
   notes: 'Videos are shared as Reels. Pictures taller than 4:5 are cropped to 4:5 by Instagram.',
 
