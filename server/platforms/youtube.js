@@ -1,0 +1,111 @@
+import { uploadTimeout } from '../browser/flow.js';
+import { parseCount, clickInViewport } from './util.js';
+
+export default {
+  id: 'youtube',
+  name: 'YouTube',
+  color: '#ff0033',
+  loginUrl: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fstudio.youtube.com%2F',
+  cookieUrl: 'https://www.youtube.com',
+  sessionCookies: ['SAPISID', '__Secure-3PAPISID'],
+  limits: { title: 100, caption: 5000 },
+  usesTitle: true,
+  notes: 'Vertical videos up to 3 minutes are published as Shorts automatically.',
+
+  async detectHandle(page) {
+    await page.goto('https://www.youtube.com/account', { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.locator('#avatar-btn, button#avatar-btn').first().click({ timeout: 8000 }).catch(() => {});
+    const handle = await page.locator('#channel-handle').first().innerText({ timeout: 5000 }).catch(() => '');
+    return handle.trim() || null;
+  },
+
+  async upload(flow, { video, text }) {
+    const { page } = flow;
+    // This address opens YouTube Studio with the upload dialog already showing.
+    await flow.goto('https://www.youtube.com/upload');
+    const picker = ['ytcp-uploads-file-picker input[type="file"]', 'input[type="file"][name="Filedata"]', 'input[type="file"]'];
+    if (!(await flow.find('file-quick', 'the upload dialog', picker, { state: 'attached', timeout: 12000, optional: true }))) {
+      await flow.click('create', 'the Create button in YouTube Studio', [
+        '#create-icon', 'ytcp-button#create-icon', 'button[aria-label="Create"]',
+      ]);
+      await flow.click('upload-item', 'the "Upload videos" menu item', [
+        '#text-item-0', 'tp-yt-paper-item:has-text("Upload video")', 'text=Upload videos',
+      ]);
+    }
+    await flow.attach('file', 'the video file chooser', picker, video.file_path);
+    flow.progress('Uploading the file');
+
+    await flow.write('title', 'the video title box', [
+      '#title-textarea #textbox', 'ytcp-video-title #textbox', 'div#textbox[aria-label*="title" i]',
+    ], text.title, { timeout: 60000 });
+    await flow.write('description', 'the video description box', [
+      '#description-textarea #textbox', 'ytcp-video-description #textbox', 'div#textbox[aria-label*="Tell viewers" i]',
+    ], text.caption);
+    await flow.click('not-for-kids', 'the "No, it\'s not made for kids" option', [
+      'tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]', 'text=No, it\'s not made for kids',
+    ]);
+
+    // Details -> Video elements -> Checks -> Visibility.
+    for (let i = 0; i < 3; i++) {
+      await flow.click(`next-${i}`, 'the Next button', ['#next-button', 'ytcp-button#next-button'], { enabled: true });
+      await flow.sleep(900);
+    }
+    await flow.click('public', 'the Public visibility option', [
+      'tp-yt-paper-radio-button[name="PUBLIC"]', '#privacy-radios tp-yt-paper-radio-button:has-text("Public")',
+    ]);
+
+    const link = await page.locator('span.video-url-fadeable a, a.ytcp-video-info').first().getAttribute('href').catch(() => null);
+
+    flow.progress('Waiting for YouTube to finish the upload');
+    await flow.waitFor('uploaded', 'the "upload complete" status', [
+      'ytcp-video-upload-progress:has-text("Checks complete")',
+      'ytcp-video-upload-progress:has-text("Upload complete")',
+      'ytcp-video-upload-progress:has-text("Processing")',
+      'ytcp-video-upload-progress:has-text("No issues found")',
+    ], { timeout: uploadTimeout(video.size) });
+
+    const clicked = await flow.publish('publish', 'the Publish button', ['#done-button', 'ytcp-button#done-button']);
+    if (!clicked) return { url: null };
+
+    await flow.waitFor('published', 'the "Video published" confirmation', [
+      'ytcp-video-share-dialog', 'tp-yt-paper-dialog:has-text("Video published")', 'ytcp-uploads-still-processing-dialog',
+    ], { timeout: 90000 });
+    return { url: link ? normalize(link) : null };
+  },
+
+  async metrics(page, post) {
+    await page.goto(post.post_url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(2500);
+    return page.evaluate(() => {
+      const d = window.ytInitialPlayerResponse?.videoDetails;
+      const html = document.documentElement.innerHTML;
+      const likeLabel = /"accessibilityText":"(?:like this video along with )?([\d.,KMB]+) (?:other people|likes)/i.exec(html)
+        || /"likeCountIfIndifferent(?:Number)?":"?([\d.,KMB]+)/i.exec(html)
+        || /"likeCount":"?(\d+)/.exec(html);
+      const comments = /"commentCount":\{"simpleText":"([\d.,KMB]+)"/.exec(html)
+        || /"engagementPanelCommentCount[^}]*?"simpleText":"([\d.,KMB]+)"/.exec(html);
+      return {
+        views: d?.viewCount ?? (/"viewCount":"(\d+)"/.exec(html)?.[1] ?? null),
+        likes: likeLabel?.[1] ?? null,
+        comments: comments?.[1] ?? null,
+      };
+    }).then((raw) => ({
+      views: parseCount(raw.views),
+      likes: parseCount(raw.likes),
+      comments: parseCount(raw.comments),
+    }));
+  },
+
+  feed: {
+    name: 'Shorts feed',
+    url: 'https://www.youtube.com/shorts',
+    next: (page) => page.keyboard.press('ArrowDown'),
+    like: (page) => clickInViewport(page, 'ytd-reel-video-renderer[is-active] #like-button button, ytd-reel-video-renderer[is-active] like-button-view-model button'),
+  },
+};
+
+function normalize(link) {
+  const url = link.startsWith('http') ? link : `https://${link.replace(/^\/\//, '')}`;
+  const id = /(?:youtu\.be\/|shorts\/|v=)([\w-]{6,})/.exec(url)?.[1];
+  return id ? `https://www.youtube.com/watch?v=${id}` : url;
+}

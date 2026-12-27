@@ -1,0 +1,27 @@
+{
+  "name": "reelpilot",
+  "version": "0.1.0",
+  "description": "Local-first cross-posting for short videos: upload once, publish to Instagram, TikTok, YouTube, X and LinkedIn through your own logged-in browser, then track every post.",
+  "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "reelpilot": "bin/reelpilot.mjs"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test test/unit.test.mjs",
+    "test:e2e": "node test/e2e.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "better-sqlite3": "^12.11.1",
+    "express": "^5.3.0",
+    "multer": "^2.5.0",
+    "playwright-core": "^1.66.1"
+  }
+}

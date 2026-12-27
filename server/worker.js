@@ -1,0 +1,387 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { all, get, run, now } from './db.js';
+import { DIRS, OPTIONS } from './config.js';
+import { emit } from './events.js';
+import { withBrowser, closeBrowser } from './browser/manager.js';
+import { Flow } from './browser/flow.js';
+import { platforms, isSignedIn } from './platforms/index.js';
+import { clean, hasAnyMetric } from './platforms/util.js';
+import { makeSelectorHelper, extractMetrics } from './llm.js';
+
+// The worker owns everything that drives a browser: connecting accounts,
+// uploading, feed warm-ups and reading analytics. One account never has two
+// things happening at once (withBrowser serialises per account).
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rand = (min, max) => min + Math.random() * (max - min);
+
+class NeedsLogin extends Error {}
+class Canceled extends Error {}
+
+const active = new Map(); // postId -> { cancel: boolean }
+const busyAccounts = new Set();
+const cooldownUntil = new Map(); // accountId -> timestamp
+export const connecting = new Set(); // accountIds with a sign-in window open
+const activeWarmups = new Map(); // warmupId -> { cancel: boolean }
+
+const ownerOfProject = (projectId) => get('SELECT user_id FROM projects WHERE id = ?', projectId)?.user_id;
+const ownerOfAccount = (accountId) => get(
+  'SELECT p.user_id FROM accounts a JOIN projects p ON p.id = a.project_id WHERE a.id = ?', accountId,
+)?.user_id;
+
+export const shotPath = (postId) => path.join(DIRS.shots, `post-${postId}.png`);
+
+function logPost(postId, message, level = 'info') {
+  run('INSERT INTO post_logs (post_id, level, message) VALUES (?, ?, ?)', postId, level, message);
+}
+
+function updatePost(post, fields) {
+  const keys = Object.keys(fields);
+  run(`UPDATE posts SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => fields[k]), post.id);
+  emit(post.user_id, 'changed', { kind: 'post', id: post.id });
+}
+
+// ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+/**
+ * Opens the account's own Chrome window on the platform's sign-in page and
+ * waits for the person to sign in. Nothing is typed for them.
+ */
+export function connectAccount(account) {
+  if (connecting.has(account.id)) return;
+  const userId = ownerOfAccount(account.id);
+  const platform = platforms[account.platform];
+  connecting.add(account.id);
+  emit(userId, 'changed', { kind: 'account', id: account.id });
+
+  withBrowser(account.id, { headless: false, url: platform.loginUrl }, async (session) => {
+    const deadline = Date.now() + 15 * 60e3;
+    while (Date.now() < deadline && !session.closed && connecting.has(account.id)) {
+      if (session.context.pages().length === 0) break; // the person closed the window
+      if (await isSignedIn(session.context, platform).catch(() => false)) {
+        await sleep(2500); // let the site finish its post-login redirects
+        const page = await session.page();
+        const handle = await platform.detectHandle(page).catch(() => null);
+        run(
+          `UPDATE accounts SET status = 'connected', handle = COALESCE(?, handle), last_checked_at = ? WHERE id = ?`,
+          handle, now(), account.id,
+        );
+        return;
+      }
+      await sleep(1500);
+    }
+  })
+    .catch((err) => console.error(`[connect ${account.id}]`, err.message))
+    .finally(() => {
+      connecting.delete(account.id);
+      emit(userId, 'changed', { kind: 'account', id: account.id });
+    });
+}
+
+export function cancelConnect(accountId) {
+  connecting.delete(accountId);
+  return closeBrowser(accountId);
+}
+
+/** Re-checks the saved sign-in without showing a window. */
+export async function checkAccount(account) {
+  const platform = platforms[account.platform];
+  const ok = await withBrowser(account.id, { headless: true }, (session) => isSignedIn(session.context, platform));
+  run('UPDATE accounts SET status = ?, last_checked_at = ? WHERE id = ?', ok ? 'connected' : 'needs_login', now(), account.id);
+  emit(ownerOfAccount(account.id), 'changed', { kind: 'account', id: account.id });
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Feed warm-up
+// ---------------------------------------------------------------------------
+
+export const WARMUP_LIMITS = { minutes: 20, likeChance: 0.5, maxLikes: 10 };
+
+/**
+ * Watches the platform's short-video feed the way a person would before
+ * posting: dwell on a clip, sometimes like it, move to the next one. It never
+ * comments, follows or messages.
+ */
+async function browseFeed(page, platform, { minutes, likeChance, maxLikes }, onTick, shouldStop) {
+  const feed = platform.feed;
+  const [minDwell, maxDwell] = platform.id === 'sandbox' ? [250, 600] : [4000, 17000];
+  await page.goto(feed.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await sleep(platform.id === 'sandbox' ? 300 : 4000);
+  const end = Date.now() + minutes * 60e3;
+  let watched = 0;
+  let liked = 0;
+  while (Date.now() < end && !shouldStop()) {
+    await sleep(Math.min(rand(minDwell, maxDwell), Math.max(0, end - Date.now())));
+    watched += 1;
+    if (liked < maxLikes && Math.random() < likeChance) {
+      if (await Promise.resolve(feed.like(page)).catch(() => false)) liked += 1;
+      await sleep(rand(300, 900));
+    }
+    await Promise.resolve(feed.next(page)).catch(() => {});
+    onTick({ watched, liked });
+  }
+  return { watched, liked };
+}
+
+export function startWarmup(warmupId) {
+  const warmup = get('SELECT * FROM warmups WHERE id = ?', warmupId);
+  const account = get('SELECT * FROM accounts WHERE id = ?', warmup.account_id);
+  const platform = platforms[account.platform];
+  const userId = ownerOfAccount(account.id);
+  const state = { cancel: false };
+  activeWarmups.set(warmupId, state);
+  const changed = () => emit(userId, 'changed', { kind: 'warmup', id: warmupId });
+
+  withBrowser(account.id, { headless: OPTIONS.headlessUploads }, async (session) => {
+    if (state.cancel) throw new Canceled();
+    if (!(await isSignedIn(session.context, platform))) throw new NeedsLogin();
+    run(`UPDATE warmups SET status = 'running', started_at = ? WHERE id = ?`, now(), warmupId);
+    changed();
+    const page = await session.page();
+    const options = { minutes: warmup.minutes, likeChance: warmup.like_chance, maxLikes: warmup.max_likes };
+    return browseFeed(page, platform, options, ({ watched, liked }) => {
+      run('UPDATE warmups SET watched = ?, liked = ? WHERE id = ?', watched, liked, warmupId);
+      changed();
+    }, () => state.cancel);
+  })
+    .then(() => run(`UPDATE warmups SET status = ?, finished_at = ? WHERE id = ?`, state.cancel ? 'canceled' : 'done', now(), warmupId))
+    .catch((err) => {
+      const message = err instanceof NeedsLogin ? 'This account is signed out. Connect it again.' : err.message;
+      run(`UPDATE warmups SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
+        state.cancel || err instanceof Canceled ? 'canceled' : 'failed', state.cancel ? null : message, now(), warmupId);
+      if (err instanceof NeedsLogin) run(`UPDATE accounts SET status = 'needs_login' WHERE id = ?`, account.id);
+    })
+    .finally(() => {
+      activeWarmups.delete(warmupId);
+      changed();
+    });
+}
+
+export function cancelWarmup(warmupId) {
+  const state = activeWarmups.get(warmupId);
+  if (state) state.cancel = true;
+}
+
+// ---------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------
+
+async function runPost(post) {
+  const account = get('SELECT * FROM accounts WHERE id = ?', post.account_id);
+  const video = get('SELECT * FROM videos WHERE id = ?', post.video_id);
+  const platform = platforms[post.platform];
+  const state = active.get(post.id);
+  const log = (message, level) => logPost(post.id, message, level);
+  const progress = (message) => updatePost(post, { progress: message });
+  let flow = null;
+
+  updatePost(post, {
+    status: post.warmup_minutes > 0 && platform.feed ? 'warming_up' : 'uploading',
+    progress: 'Opening the browser',
+    started_at: now(),
+    finished_at: null,
+    error: null,
+    has_shot: 0,
+    attempts: post.attempts + 1,
+  });
+  log(`Starting ${post.dry_run ? 'dry run' : 'upload'} to ${platform.name} (${account.label}).`);
+
+  try {
+    if (!platform) throw new Error(`Unknown platform "${post.platform}".`);
+    if (!fs.existsSync(video.file_path)) throw new Error(`The video file is missing: ${video.file_path}`);
+
+    const result = await withBrowser(account.id, { headless: OPTIONS.headlessUploads }, async (session) => {
+      if (state.cancel) throw new Canceled();
+      if (!(await isSignedIn(session.context, platform))) throw new NeedsLogin();
+      const page = await session.page();
+      try {
+        if (post.warmup_minutes > 0 && platform.feed) {
+          log(`Warming up on the ${platform.feed.name} for ${post.warmup_minutes} min.`);
+          const { lastInsertRowid } = run(
+            `INSERT INTO warmups (account_id, post_id, status, minutes, like_chance, max_likes, started_at)
+             VALUES (?, ?, 'running', ?, 0.1, 3, ?)`,
+            account.id, post.id, post.warmup_minutes, now(),
+          );
+          const done = await browseFeed(page, platform, { minutes: post.warmup_minutes, likeChance: 0.1, maxLikes: 3 },
+            ({ watched, liked }) => {
+              run('UPDATE warmups SET watched = ?, liked = ? WHERE id = ?', watched, liked, lastInsertRowid);
+              progress(`Watching the feed (${watched} clips)`);
+            }, () => state.cancel);
+          run(`UPDATE warmups SET status = 'done', finished_at = ? WHERE id = ?`, now(), lastInsertRowid);
+          log(`Warm-up done: watched ${done.watched}, liked ${done.liked}.`);
+          if (state.cancel) throw new Canceled();
+          updatePost(post, { status: 'uploading' });
+        }
+
+        progress('Opening the upload page');
+        flow = new Flow({
+          page,
+          platform: platform.id,
+          log,
+          progress,
+          ai: makeSelectorHelper(post.user_id, platform.name),
+          dryRun: !!post.dry_run,
+        });
+        return await platform.upload(flow, {
+          video,
+          account,
+          text: { title: post.title, caption: post.caption },
+        });
+      } catch (err) {
+        // Keep a picture of where it stopped; it is the fastest way to see why.
+        if (!(err instanceof Canceled) && !state.cancel) {
+          const saved = await page.screenshot({ path: shotPath(post.id) }).then(() => true).catch(() => false);
+          if (saved) run('UPDATE posts SET has_shot = 1 WHERE id = ?', post.id);
+        }
+        throw err;
+      }
+    });
+
+    if (post.dry_run) {
+      log('Dry run finished: every step up to the final click worked.');
+      updatePost(post, { status: 'dry_run_ok', progress: '', finished_at: now(), ai_calls: flow?.aiCalls || 0 });
+    } else {
+      log(result.url ? `Published: ${result.url}` : 'Published. The link could not be read back automatically; paste it in to track analytics.');
+      updatePost(post, {
+        status: 'published', progress: '', post_url: result.url || null, finished_at: now(), ai_calls: flow?.aiCalls || 0,
+      });
+    }
+  } catch (err) {
+    const afterPublish = !!flow?.publishClicked;
+    let status = 'failed';
+    let message = err.message;
+    if (err instanceof NeedsLogin) {
+      status = 'needs_login';
+      message = `${account.label} is signed out of ${platform.name}. Connect it again, then retry.`;
+      run(`UPDATE accounts SET status = 'needs_login' WHERE id = ?`, account.id);
+      emit(post.user_id, 'changed', { kind: 'account', id: account.id });
+    } else if (err instanceof Canceled || state.cancel) {
+      status = afterPublish ? 'unconfirmed' : 'canceled';
+      message = afterPublish ? 'Canceled after the post button was clicked. Check the account before retrying.' : null;
+    } else if (afterPublish) {
+      // The final click happened, so the post may exist. Retrying blindly could post twice.
+      status = 'unconfirmed';
+      message = `The post button was clicked but the confirmation never showed (${err.message}). Check the account before retrying.`;
+    }
+    if (message) log(message, 'error');
+    updatePost(post, { status, progress: '', error: message, finished_at: now(), ai_calls: flow?.aiCalls || 0 });
+  }
+}
+
+function tick() {
+  const due = all(
+    `SELECT p.*, pr.user_id FROM posts p JOIN projects pr ON pr.id = p.project_id
+     WHERE p.status = 'queued' AND (p.scheduled_at IS NULL OR p.scheduled_at <= ?) ORDER BY p.id`,
+    now(),
+  );
+  for (const post of due) {
+    if (busyAccounts.size >= OPTIONS.concurrency) break;
+    if (busyAccounts.has(post.account_id) || connecting.has(post.account_id)) continue;
+    if ((cooldownUntil.get(post.account_id) || 0) > Date.now()) continue;
+    busyAccounts.add(post.account_id);
+    active.set(post.id, { cancel: false });
+    runPost(post)
+      .catch((err) => console.error(`[post ${post.id}]`, err))
+      .finally(() => {
+        active.delete(post.id);
+        busyAccounts.delete(post.account_id);
+        if (post.platform !== 'sandbox') cooldownUntil.set(post.account_id, Date.now() + OPTIONS.spacingSeconds * 1000);
+        setImmediate(tick);
+      });
+  }
+}
+
+export const kick = () => setImmediate(tick);
+
+export async function cancelPost(postId) {
+  const post = get('SELECT * FROM posts WHERE id = ?', postId);
+  const state = active.get(postId);
+  if (state) {
+    state.cancel = true;
+    await closeBrowser(post.account_id); // interrupts whatever step is waiting
+    return;
+  }
+  if (post.status === 'queued') {
+    run(`UPDATE posts SET status = 'canceled', finished_at = ? WHERE id = ?`, now(), postId);
+    emit(ownerOfProject(post.project_id), 'changed', { kind: 'post', id: postId });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Analytics
+// ---------------------------------------------------------------------------
+
+const refreshing = new Set(); // postIds
+
+/** Reads fresh numbers for the given posts, one browser per account. */
+export async function refreshMetrics(postIds) {
+  const posts = postIds
+    .map((id) => get(
+      `SELECT p.*, pr.user_id FROM posts p JOIN projects pr ON pr.id = p.project_id
+       WHERE p.id = ? AND p.status = 'published' AND p.post_url IS NOT NULL`, id,
+    ))
+    .filter((p) => p && !refreshing.has(p.id));
+  const byAccount = new Map();
+  for (const p of posts) {
+    refreshing.add(p.id);
+    if (!byAccount.has(p.account_id)) byAccount.set(p.account_id, []);
+    byAccount.get(p.account_id).push(p);
+  }
+
+  await Promise.all([...byAccount].map(([accountId, group]) =>
+    withBrowser(accountId, { headless: OPTIONS.headlessMetrics }, async (session) => {
+      const page = await session.page();
+      for (const post of group) {
+        const platform = platforms[post.platform];
+        let metrics = null;
+        let source = 'page';
+        try {
+          metrics = clean(await platform.metrics(page, post));
+          if (!hasAnyMetric(metrics)) {
+            // The scripted reader found nothing; let the model read the page text if AI is on.
+            const user = get('SELECT ai_enabled FROM users WHERE id = ?', post.user_id);
+            if (user?.ai_enabled) {
+              const text = (await page.evaluate(() => document.body.innerText)).replace(/\n{2,}/g, '\n').slice(0, 6000);
+              metrics = clean(await extractMetrics(post.user_id, platform.name, text));
+              source = 'ai';
+            }
+          }
+        } catch (err) {
+          console.error(`[metrics ${post.id}]`, err.message);
+        }
+        if (hasAnyMetric(metrics)) {
+          run(
+            'INSERT INTO metrics (post_id, views, likes, comments, shares, saves, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            post.id, metrics.views, metrics.likes, metrics.comments, metrics.shares, metrics.saves, source,
+          );
+        }
+        run('UPDATE posts SET metrics_checked_at = ? WHERE id = ?', now(), post.id);
+        emit(post.user_id, 'changed', { kind: 'metrics', id: post.id });
+      }
+    }).catch((err) => console.error(`[metrics account ${accountId}]`, err.message))
+      .finally(() => group.forEach((p) => refreshing.delete(p.id)))));
+}
+
+/** New posts are read hourly, then less often as they age. */
+function metricsTick() {
+  const posts = all(`SELECT id, account_id, finished_at, metrics_checked_at FROM posts
+    WHERE status = 'published' AND post_url IS NOT NULL AND platform != 'sandbox'`);
+  const due = posts.filter((p) => {
+    if (busyAccounts.has(p.account_id) || connecting.has(p.account_id)) return false;
+    const ageHours = (Date.now() - new Date(p.finished_at).getTime()) / 3.6e6;
+    const everyHours = ageHours < 48 ? 1 : ageHours < 14 * 24 ? 6 : ageHours < 90 * 24 ? 24 : Infinity;
+    if (!p.metrics_checked_at) return ageHours > 5 / 60; // give the platform a few minutes first
+    return (Date.now() - new Date(p.metrics_checked_at).getTime()) / 3.6e6 >= everyHours;
+  });
+  if (due.length) refreshMetrics(due.map((p) => p.id)).catch((err) => console.error('[metrics]', err.message));
+}
+
+export function startWorker() {
+  setInterval(tick, 3000).unref();
+  setInterval(metricsTick, 5 * 60e3).unref();
+  kick();
+}
