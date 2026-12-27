@@ -34,7 +34,7 @@ const page = (title, body, user) => `<!doctype html>
   .reel { height: 86vh; display: flex; flex-direction: column; justify-content: flex-end; scroll-snap-align: start; }
   .muted { color: #64748b; }
 </style></head><body>
-<header><b>Sandbox</b>${user ? `<a href="/sandbox/">Home</a><a href="/sandbox/feed">Feed</a><a href="/sandbox/upload">Upload</a><span data-test="me">@${esc(user)}</span>` : ''}</header>
+<header><b>Sandbox</b>${user ? `<a href="/sandbox/">Home</a><a href="/sandbox/upload">Upload</a><span data-test="me">@${esc(user)}</span>` : ''}</header>
 <main>${body}</main></body></html>`;
 
 function stats(post) {
@@ -84,12 +84,12 @@ sandboxSite.get('/', (req, res) => {
 sandboxSite.get('/upload', (req, res) => {
   res.send(page('Upload', `<div class="card"><h2>Upload a video</h2>
     <button type="button" id="pick">Select video</button>
-    <input type="file" accept="video/*" id="file" hidden>
+    <input type="file" accept="video/*,image/*" id="file" hidden>
     <p class="muted" data-test="status" id="status">No file selected</p>
     <label>Title<input type="text" name="title" maxlength="100"></label>
     <label>Caption</label>
     <div class="box" data-test="caption" contenteditable="true" role="textbox"></div>
-    <button type="button" data-test="publish" id="publish" disabled>Publish</button>
+    <button type="button" data-test="publish" id="publish">Publish</button>
     <p id="done"></p></div>
     <script>
       const file = document.getElementById('file'), status = document.getElementById('status'), publish = document.getElementById('publish');
@@ -97,6 +97,7 @@ sandboxSite.get('/upload', (req, res) => {
       file.onchange = () => {
         if (!file.files[0]) return;
         status.textContent = 'Uploading 0%';
+        publish.disabled = true;
         let pct = 0;
         const t = setInterval(() => {
           pct += 20;
@@ -109,7 +110,7 @@ sandboxSite.get('/upload', (req, res) => {
         const res = await fetch('/sandbox/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
           title: document.querySelector('input[name=title]').value,
           caption: document.querySelector('[data-test=caption]').innerText,
-          fileName: file.files[0].name, fileSize: file.files[0].size,
+          fileName: file.files[0] ? file.files[0].name : '', fileSize: file.files[0] ? file.files[0].size : 0,
         }) });
         const { id } = await res.json();
         setTimeout(() => {
@@ -121,7 +122,7 @@ sandboxSite.get('/upload', (req, res) => {
 
 sandboxSite.post('/posts', (req, res) => {
   const { title = '', caption = '', fileName = '', fileSize = 0 } = req.body || {};
-  if (!fileName) return res.status(400).json({ error: 'No file' });
+  if (!fileName && !String(caption).trim() && !String(title).trim()) return res.status(400).json({ error: 'Nothing to post' });
   const { lastInsertRowid } = run(
     'INSERT INTO sandbox_posts (handle, title, caption, file_name, file_size) VALUES (?, ?, ?, ?, ?)',
     me(req), String(title).slice(0, 100), String(caption).slice(0, 2200), String(fileName).slice(0, 200), Number(fileSize) || 0,
@@ -139,23 +140,3 @@ sandboxSite.get('/p/:id', (req, res) => {
     <p data-test="stats"><b>${statLine(stats(post))}</b></p></div>`, me(req)));
 });
 
-sandboxSite.get('/feed', (req, res) => {
-  const names = ['latte art in 20 seconds', 'my desk setup', 'three chords, one song', 'sunrise run', 'how I plan a week', 'tiny apartment tour', 'the fastest pasta', 'studio day', 'street food crawl', 'one-minute stretch'];
-  const reels = Array.from({ length: 40 }, (_, i) => `<div class="card reel" data-reel="${i}">
-      <h3>${names[i % names.length]}</h3><p class="muted">@creator${i + 1}</p>
-      <div><button type="button" data-test="like">Like</button></div></div>`).join('');
-  res.send(page('Feed', `<div id="feed">${reels}</div>
-    <script>
-      let at = 0;
-      const reels = [...document.querySelectorAll('.reel')];
-      addEventListener('keydown', (e) => {
-        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-        e.preventDefault();
-        at = Math.max(0, Math.min(reels.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)));
-        reels[at].scrollIntoView({ block: 'center' });
-      });
-      document.getElementById('feed').onclick = (e) => {
-        if (e.target.dataset.test === 'like') { e.target.classList.toggle('on'); e.target.textContent = e.target.classList.contains('on') ? 'Liked' : 'Like'; }
-      };
-    </script>`, me(req)));
-});

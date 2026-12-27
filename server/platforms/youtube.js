@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, clickInViewport } from './util.js';
+import { parseCount } from './util.js';
 
 export default {
   id: 'youtube',
@@ -9,6 +9,7 @@ export default {
   cookieUrl: 'https://www.youtube.com',
   sessionCookies: ['SAPISID', '__Secure-3PAPISID'],
   limits: { title: 100, caption: 5000 },
+  kinds: ['video'],
   usesTitle: true,
   notes: 'Vertical videos up to 3 minutes are published as Shorts automatically.',
 
@@ -108,12 +109,6 @@ export default {
     }));
   },
 
-  feed: {
-    name: 'Shorts feed',
-    url: 'https://www.youtube.com/shorts',
-    next: (page) => page.keyboard.press('ArrowDown'),
-    like: (page) => clickInViewport(page, 'ytd-reel-video-renderer[is-active] #like-button button, ytd-reel-video-renderer[is-active] like-button-view-model button'),
-  },
 };
 
 function normalize(link) {

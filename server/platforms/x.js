@@ -10,6 +10,7 @@ export default {
   sessionCookies: ['auth_token'],
   limits: { caption: 280 },
   usesTitle: false,
+  kinds: ['video', 'image', 'text'],
   notes: 'Posts are limited to 280 characters and 2 min 20 s of video unless the account has Premium.',
 
   async detectHandle(page) {
@@ -23,7 +24,7 @@ export default {
     return name ? `@${name}` : null;
   },
 
-  async upload(flow, { video, text, account }) {
+  async upload(flow, { kind, video, image, text, account }) {
     const { page } = flow;
     const name = account.handle?.replace(/^@/, '');
     const statusLink = `a[href*="/${name}/status/" i]`;
@@ -40,24 +41,28 @@ export default {
     ];
     const rejected = () => page.locator(`${box} button[aria-label^="Retry"]`).first().isVisible().catch(() => false);
 
-    await flow.attach('file', 'the media file chooser', [
-      `${box} input[type="file"]`, 'input[data-testid="fileInput"]', 'input[type="file"][accept*="video"]', 'input[type="file"]',
-    ], video.file_path, { timeout: 40000 });
-    flow.progress('Uploading the file');
-    await flow.find('preview', 'the video preview in the post', [
-      `${box} video`, `${box} [aria-label^="Preview of"]`, '[data-testid="attachments"] video', '[data-testid="attachments"]',
-    ], { timeout: 60000 });
+    const media = kind === 'video' ? video : kind === 'image' ? image : null;
+    if (media) {
+      await flow.attach('file', 'the media file chooser', [
+        `${box} input[type="file"]`, 'input[data-testid="fileInput"]', 'input[type="file"][accept*="video"]', 'input[type="file"]',
+      ], media.file_path, { timeout: 40000 });
+      flow.progress('Uploading the file');
+      await flow.find(kind === 'video' ? 'preview' : 'preview-picture', `the ${kind === 'video' ? 'video' : 'picture'} preview in the post`, kind === 'video'
+        ? [`${box} video`, `${box} [aria-label^="Preview of"]`, '[data-testid="attachments"] video', '[data-testid="attachments"]']
+        : [`${box} img[src^="blob:"]`, `${box} [aria-label^="Preview of"]`, '[data-testid="attachments"] img', '[data-testid="attachments"]'],
+      { timeout: 60000 });
 
-    // With no text typed, the Post button stays grey until the video has uploaded.
-    // Once there is text it lights up straight away, so wait for the video first.
-    let refused = false;
-    await flow.until('the video to finish uploading', async () => {
-      refused = await rejected();
-      if (refused) return true;
-      return !!(await flow.find('upload-done', 'the Post button', postButton, { optional: true, timeout: 800, enabled: true }));
-    }, uploadTimeout(video.size));
-    if (refused) throw new Error('X did not accept the video (it offers "Retry"). Check the length and size limits for this account.');
-    flow.log('The video has uploaded.');
+      // With no text typed, the Post button stays grey until the file has uploaded.
+      // Once there is text it lights up straight away, so wait for the file first.
+      let refused = false;
+      await flow.until('the file to finish uploading', async () => {
+        refused = await rejected();
+        if (refused) return true;
+        return !!(await flow.find('upload-done', 'the Post button', postButton, { optional: true, timeout: 800, enabled: true }));
+      }, uploadTimeout(media.size));
+      if (refused) throw new Error('X did not accept the file (it offers "Retry"). Check the length and size limits for this account.');
+      flow.log(`The ${kind === 'video' ? 'video' : 'picture'} has uploaded.`);
+    }
 
     await flow.write('caption', 'the post text box', [
       `${box} textarea`, `${box} div[data-testid="tweetTextarea_0"]`, `${box} div[role="textbox"][contenteditable="true"]`,

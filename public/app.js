@@ -50,6 +50,8 @@ const state = {
   chatLive: '',
   authTab: 'login',
   queueFilter: 'all',
+  campOpen: new Map(),   // campaign id -> whether its card is open
+  newVideoId: null,      // video picked on the Videos page for a new campaign
   activeCount: 0,
 };
 
@@ -76,8 +78,7 @@ function ago(t) {
 
 const STATUS = {
   queued: ['Queued', ''],
-  warming_up: ['Warming up', 'live'],
-  uploading: ['Uploading', 'live'],
+  uploading: ['Posting', 'live'],
   published: ['Published', 'ok'],
   dry_run_ok: ['Dry run OK', 'ok'],
   unconfirmed: ['Check needed', 'warn'],
@@ -85,7 +86,8 @@ const STATUS = {
   failed: ['Failed', 'bad'],
   canceled: ['Canceled', ''],
 };
-const ACTIVE = ['queued', 'warming_up', 'uploading'];
+const ACTIVE = ['queued', 'uploading'];
+const KIND = { video: 'Video', image: 'Picture', text: 'Text only' };
 const ATTENTION = ['failed', 'unconfirmed', 'needs_login'];
 
 function statusChip(post) {
@@ -100,6 +102,9 @@ const plat = (id) => h`<span class="plat"><span class="dot" style="background:${
 const thumb = (videoId, has, cls = 'thumb') => (has
   ? h`<img class="${cls}" src="/api/videos/${videoId}/thumb" alt="" loading="lazy">`
   : h`<div class="${cls}"></div>`);
+
+// What a post or campaign looks like in a list: the video's frame, or "Aa" for text.
+const postThumb = (videoId, has, textOnly) => (textOnly || !videoId ? h`<div class="thumb txt">${textOnly ? 'Aa' : ''}</div>` : thumb(videoId, has));
 
 // --- views ------------------------------------------------------------------------
 
@@ -238,79 +243,96 @@ const views = {
               <b class="truncate" title="${v.title}">${v.title || v.original_name}</b>
               <span class="muted small">${[duration(v.duration), v.width ? `${v.width}×${v.height}` : '', fileSize(v.size)].filter(Boolean).join(' · ')}</span>
               <span class="muted small">${v.published ? `Published ${v.published}×` : 'Not posted yet'}${Object.keys(v.overrides).length ? ' · custom text' : ''}</span>
-              <div class="row"><button data-act="editVideo" data-id="${v.id}">Edit text</button><button class="danger" data-act="removeVideo" data-id="${v.id}">Remove</button></div>
+              <div class="row"><button class="primary" data-act="campaignFor" data-id="${v.id}">Start campaign</button><button data-act="editVideo" data-id="${v.id}">Edit text</button><button class="danger" data-act="removeVideo" data-id="${v.id}">Remove</button></div>
             </div></div>`)}</div>`
           : h`<div class="card empty">No videos yet.</div>`}
       </div>`,
   },
 
-  upload: {
-    title: 'Upload',
+  new: {
+    title: 'New campaign',
     live: false,
-    after: () => { const form = $('form[data-submit=startBatch]'); if (form) changes.composeSummary(null, form); },
+    after: () => { const form = $('form[data-submit=startCampaign]'); if (form) changes.campaignForm(null, form); },
     load: async () => {
       const [videos, accounts] = await Promise.all([api('GET', `/projects/${pid()}/videos`), api('GET', `/projects/${pid()}/accounts`)]);
       return { videos: videos.videos, accounts: accounts.accounts };
     },
     render: ({ videos, accounts }) => {
-      if (!videos.length || !accounts.length) {
-        return h`${head('Upload')}<div class="card empty">
-          ${!accounts.length ? h`<p>First <a href="#/accounts">add and connect an account</a>.</p>` : ''}
-          ${!videos.length ? h`<p>${accounts.length ? `${currentProject().name} has no videos yet.` : 'Then'} <a href="#/library">${accounts.length ? 'Add videos to its library' : 'add videos to the library'}</a>${accounts.length ? ' to start an upload.' : '.'}</p>` : ''}</div>`;
+      if (!accounts.length) {
+        return h`${head('New campaign')}<div class="card empty"><p>First <a href="#/accounts">add and connect an account</a> in ${currentProject().name}.</p></div>`;
       }
-      const withFeed = accounts.some((a) => platform(a.platform).feed);
+      const chosen = videos.find((v) => v.id === state.newVideoId) || videos[0] || null;
       return h`
-        ${head('Upload', `Posting from ${currentProject().name}. Every video you tick goes to every account left ticked.`)}
-        <form class="stack" data-submit="startBatch" data-change="composeSummary">
-          <div class="card">
-            <div class="row"><h2 class="grow">1. Videos</h2><button type="button" class="link" data-act="tickAll" data-name="videoIds">Select all</button></div>
-            <div class="grid">${videos.map((v) => h`<label class="card vcard" style="font-weight:400">
-              <input type="checkbox" name="videoIds" value="${v.id}">
+        ${head('New campaign', `One thing to say, sent to the ${currentProject().name} accounts you choose. Each account gets one post.`)}
+        <form class="stack" data-submit="startCampaign" data-change="campaignForm">
+          <div class="card fields">
+            <h2>1. What to post</h2>
+            <div class="row">
+              <label class="pick"><input type="radio" name="content" value="video" ${chosen ? new Raw('checked') : new Raw('disabled')}> A video from the library</label>
+              <label class="pick"><input type="radio" name="content" value="text" ${chosen ? '' : new Raw('checked')}> Text only</label>
+              ${videos.length ? '' : h`<span class="muted small">No videos yet. <a href="#/library">Add one</a> to post a video or a picture.</span>`}
+            </div>
+            <div class="grid" id="video-pick">${videos.map((v) => h`<label class="card vcard" style="font-weight:400">
+              <input type="radio" name="videoId" value="${v.id}" ${v.id === chosen?.id ? new Raw('checked') : ''}>
               ${thumb(v.id, v.has_thumb, 'pic')}
               <div class="body"><b class="truncate">${v.title || v.original_name}</b>
               <span class="muted small">${duration(v.duration)}${v.published ? ` · posted ${v.published}×` : ''}</span></div></label>`)}</div>
-          </div>
-          <div class="card">
-            <div class="row"><h2 class="grow">2. ${currentProject().name} accounts <span class="muted small" style="font-weight:400">all connected accounts are ticked; untick any to skip</span></h2><button type="button" class="link" data-act="tickAll" data-name="accountIds">All / none</button></div>
-            <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr))">${accounts.map((a) => h`<label class="pick">
-              <input type="checkbox" name="accountIds" value="${a.id}" ${new Raw(a.status === 'connected' ? 'checked' : 'disabled')}>
-              <span class="grow">${plat(a.platform)}<br><span class="muted small">${a.label}${a.status === 'connected' ? '' : ' · connect it first'}</span></span></label>`)}</div>
+            <div class="fields two">
+              <label>Title <span class="hint">the first line of the post; the video title on YouTube</span><input name="title" maxlength="300"></label>
+              <label>Campaign name <span class="hint">only you see it; left empty, the title is used</span><input name="name" maxlength="100"></label>
+            </div>
+            <label>Text<textarea name="description" rows="4" maxlength="5000"></textarea></label>
+            <label>Hashtags<input name="hashtags" maxlength="1000" placeholder="#one #two"></label>
+            <p class="muted small" style="margin:0">Each platform gets this in its own shape: X is kept to 280 characters, YouTube uses the title separately. <button type="button" class="link" data-act="videoText" id="video-text">Use the video's saved text</button></p>
           </div>
           <div class="card fields">
-            <h2>3. Options</h2>
-            <div class="fields two">
-              <label>Warm up first <span class="hint">minutes of watching the feed on each account before its first post; 0 turns it off</span>
-                <input type="number" name="warmupMinutes" min="0" max="20" step="0.5" value="0" ${withFeed ? '' : new Raw('disabled')}></label>
-              <label>Schedule <span class="hint">leave empty to start now; ReelPilot must be running at that time</span>
-                <input type="datetime-local" name="scheduledAt"></label>
+            <div class="row"><h2 class="grow">2. Where it goes</h2><button type="button" class="link" data-act="tickTargets">All / none</button></div>
+            <div class="targets">${accounts.map((a) => h`<div class="target" data-kinds="${platform(a.platform).kinds.join(',')}" data-connected="${a.status === 'connected' ? 1 : 0}">
+              <label class="pick grow"><input type="checkbox" name="accountIds" value="${a.id}">
+                <span class="grow">${plat(a.platform)} <span class="muted">${a.label}${a.handle ? ` · ${a.handle}` : ''}</span><span class="muted small why"></span></span></label>
+              <select name="kind-${a.id}" aria-label="What ${a.label} gets">${platform(a.platform).kinds.map((k) => h`<option value="${k}">${KIND[k]}</option>`)}</select>
+            </div>`)}</div>
+            <div class="row" id="picture-row" hidden>
+              <img id="picture-preview" class="frame" alt="The picture that will be posted">
+              <label style="max-width:240px">Picture taken at <span class="hint">seconds into the video</span>
+                <input type="number" name="pictureAt" min="0" step="0.5" value="1"></label>
+              <span class="muted small grow">Picture posts use one frame of the video. Instagram crops pictures taller than 4:5.</span>
             </div>
-            <label class="check"><input type="checkbox" name="dryRun"> Dry run: go through every step but stop before the final post button</label>
+          </div>
+          <div class="card fields">
+            <h2>3. When</h2>
+            <label style="max-width:320px">Schedule <span class="hint">leave empty to start now; ReelPilot must be running at that time</span>
+              <input type="datetime-local" name="scheduledAt"></label>
+            <label class="check"><input type="checkbox" name="dryRun"> Dry run: go through every step on the real site but stop before the final post button</label>
           </div>
           <div class="card row">
             <span class="grow" id="compose-summary">Nothing selected yet.</span>
-            <button class="primary big" id="compose-go" disabled>Start upload</button>
+            <button class="primary big" id="compose-go" disabled>Start campaign</button>
           </div>
         </form>`;
     },
   },
 
-  queue: {
-    title: 'Queue',
+  campaigns: {
+    title: 'Campaigns',
     live: true,
-    load: async () => (await api('GET', `/projects/${pid()}/posts`)).posts,
-    render: (posts) => {
+    load: async () => (await api('GET', `/projects/${pid()}/campaigns`)).campaigns,
+    render: (campaigns) => {
       const filters = {
         all: ['All', () => true],
         active: ['In progress', (p) => ACTIVE.includes(p.status)],
         attention: ['Need attention', (p) => ATTENTION.includes(p.status)],
         published: ['Published', (p) => p.status === 'published'],
       };
-      const shown = posts.filter(filters[state.queueFilter][1]);
+      const has = (fn) => (c) => (fn === filters.all[1] ? true : c.posts.some(fn));
+      const shown = campaigns.filter(has(filters[state.queueFilter][1]));
       return h`
-        ${head('Queue', 'Every upload, live. Open a row to see its steps, a screenshot of any failure, and the text that was used.')}
+        ${head('Campaigns', `Everything ${currentProject().name} has sent or is sending. Each campaign lists its posts, one per account.`,
+          h`<button class="primary" data-act="newCampaign">New campaign</button>`)}
         <div class="stack">
-          <div class="row">${Object.entries(filters).map(([key, [label, fn]]) => h`<button class="${state.queueFilter === key ? 'primary' : ''}" data-act="queueFilter" data-key="${key}">${label} (${posts.filter(fn).length})</button>`)}</div>
-          ${shown.length ? h`<div class="card table-wrap">${postTable(shown, true)}</div>` : h`<div class="card empty">Nothing here.</div>`}
+          <div class="row">${Object.entries(filters).map(([key, [label, fn]]) => h`<button class="${state.queueFilter === key ? 'primary' : ''}" data-act="queueFilter" data-key="${key}">${label} (${campaigns.filter(has(fn)).length})</button>`)}</div>
+          ${shown.length ? shown.map((c, i) => campaignCard(c, i))
+            : h`<div class="card empty">${campaigns.length ? 'Nothing here.' : h`No campaigns yet. <a href="#/new">Start the first one</a>.`}</div>`}
         </div>`;
     },
   },
@@ -321,10 +343,21 @@ const views = {
     load: async () => api('GET', `/projects/${pid()}/analytics`),
     render: (a) => {
       const max = Math.max(1, ...a.byPlatform.map((p) => p.views));
+      const s = a.schedule;
+      const every = { 0: 'Off', 1: 'Every hour', 12: 'Every 12 hours', 24: 'Every 24 hours' };
+      const when = s.everyHours
+        ? `${s.ranAt ? `Last automatic run ${ago(s.ranAt)}` : 'No automatic run yet'} · next ${parseTime(s.nextAt) <= new Date() ? 'within a minute' : `at ${parseTime(s.nextAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`}`
+        : 'Automatic collection is off. Press "Collect now" when you want fresh numbers.';
       return h`
-        ${head('Analytics', 'Numbers are read from each post\'s page with the account that posted it: hourly for two days, then every six hours, then daily.',
-          h`<button data-act="refreshMetrics">Refresh now</button>`)}
-        ${a.totals.posts ? h`<div class="stack">
+        ${head('Analytics', 'Numbers are read from each post\'s own page, with the account that posted it.')}
+        <div class="stack">
+          <div class="card fields">
+            <div class="row"><label class="inline grow">Collect automatically
+              <select data-change="analyticsEvery" aria-label="How often analytics are collected">${Object.entries(every).map(([hours, label]) => h`<option value="${hours}" ${Number(hours) === s.everyHours ? new Raw('selected') : ''}>${label}</option>`)}</select></label>
+            <button data-act="refreshMetrics" ${s.running ? new Raw('disabled') : ''}>Collect now</button></div>
+            <span class="muted small">${s.running ? 'Collecting now…' : when}${s.everyHours ? ' The schedule covers all your projects and runs while ReelPilot is open.' : ''}</span>
+          </div>
+        ${a.totals.posts ? h`
           <div class="tiles">${['views', 'likes', 'comments', 'shares', 'saves'].map((k) => h`<div class="card tile"><b>${compact(a.totals[k])}</b><span class="muted">${k[0].toUpperCase() + k.slice(1)}</span></div>`)}</div>
           <div class="card"><h2>Views over time</h2>${lineChart(a.timeline)}</div>
           <div class="card table-wrap"><h2>By platform</h2><table class="table">
@@ -333,50 +366,20 @@ const views = {
               <td><div class="bar" style="width:${Math.round((p.views / max) * 100)}%;background:${platform(p.platform).color}"></div></td>
               <td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td></tr>`)}
           </table></div>
-          <div class="card table-wrap"><h2>By video</h2><table class="table">
-            <tr><th>Video</th><th class="num">Views</th><th class="num">Likes</th><th class="num">Comments</th><th>Where it went</th></tr>
-            ${a.byVideo.map((v) => h`<tr>
-              <td><div class="row" style="flex-wrap:nowrap">${thumb(v.videoId, v.hasThumb)}<b>${v.title}</b></div></td>
-              <td class="num">${num(v.views)}</td><td class="num">${num(v.likes)}</td><td class="num">${num(v.comments)}</td>
-              <td><div class="row">${v.posts.map((p) => h`<button class="chip" data-act="postDetail" data-id="${p.id}" title="${p.account_label}">
-                <span class="dot" style="background:${platform(p.platform).color}"></span>${platform(p.platform).name} ${p.views == null ? (p.likes == null ? '–' : `${compact(p.likes)} likes`) : compact(p.views)}</button>`)}</div></td></tr>`)}
-          </table></div>
-        </div>` : h`<div class="card empty">Analytics appear here once a post is published.</div>`}`;
+          <div class="card table-wrap"><h2>By campaign</h2><table class="table tree">
+            <tr><th>Campaign and its posts</th><th class="num">Views</th><th class="num">Likes</th><th class="num">Comments</th><th class="num">Shares</th><th>Read</th></tr>
+            ${a.campaigns.map((c) => h`<tr class="group">
+                <td><div class="row" style="flex-wrap:nowrap">${postThumb(c.video_id, c.has_thumb, !c.video_id)}<span><b>${c.name}</b><br><span class="muted small">${c.posts.length} post${c.posts.length === 1 ? '' : 's'} · started ${ago(c.created_at)}</span></span></div></td>
+                <td class="num"><b>${num(c.totals.views)}</b></td><td class="num"><b>${num(c.totals.likes)}</b></td><td class="num"><b>${num(c.totals.comments)}</b></td><td class="num"><b>${num(c.totals.shares)}</b></td>
+                <td><button data-act="refreshCampaign" data-id="${c.id}">Collect</button></td></tr>
+              ${c.posts.map((p) => h`<tr class="sub">
+                <td><button class="link" data-act="postDetail" data-id="${p.id}">${plat(p.platform)}</button> <span class="muted">${p.account_label} · ${KIND[p.kind]}</span>
+                  ${p.post_url ? h` · <a href="${p.post_url}" target="_blank" rel="noopener">View post</a>` : h` · <span class="muted">no link saved</span>`}</td>
+                <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td>
+                <td class="muted small nowrap">${p.metrics_at ? ago(p.metrics_at) : 'not yet'}</td></tr>`)}`)}
+          </table></div>` : h`<div class="card empty">Analytics appear here once a post is published.</div>`}
+        </div>`;
     },
-  },
-
-  warmup: {
-    title: 'Warm-up',
-    live: true,
-    load: async () => {
-      const [accounts, warmups] = await Promise.all([api('GET', `/projects/${pid()}/accounts`), api('GET', `/projects/${pid()}/warmups`)]);
-      return { accounts: accounts.accounts.filter((a) => platform(a.platform).feed), warmups: warmups.warmups };
-    },
-    render: ({ accounts, warmups }) => h`
-      ${head('Warm-up', 'Spend a few minutes in the Reels, For You or Shorts feed as the account before it posts: watch clips for a natural length of time and like a few.')}
-      <div class="stack">
-        <div class="note warn">This is automated activity on your own account. It only watches and (if you allow it) likes; it never comments, follows or messages. Platforms' terms restrict automation, so keep sessions short and occasional.</div>
-        ${accounts.length ? h`<form class="card fields" data-submit="startWarmup">
-          <h2>Start a session</h2>
-          <div class="fields two">
-            <label>Account<select name="accountId">${accounts.map((a) => h`<option value="${a.id}" ${a.status === 'connected' ? '' : new Raw('disabled')}>${platform(a.platform).name} · ${a.label}${a.status === 'connected' ? '' : ' (not connected)'}</option>`)}</select></label>
-            <label>Minutes<input type="number" name="minutes" min="0.5" max="20" step="0.5" value="3"></label>
-          </div>
-          <div class="fields two">
-            <label>Chance to like a clip <span class="hint">percent, 0 for watch only</span><input type="number" name="likePercent" min="0" max="50" step="5" value="10"></label>
-            <label>Most likes in one session<input type="number" name="maxLikes" min="0" max="10" value="3"></label>
-          </div>
-          <div><button class="primary">Start warm-up</button></div>
-        </form>` : h`<div class="card empty">Add an Instagram, TikTok or YouTube account to use warm-ups.</div>`}
-        ${warmups.length ? h`<div class="card table-wrap"><h2>Sessions</h2><table class="table">
-          <tr><th>Account</th><th>Status</th><th class="num">Watched</th><th class="num">Liked</th><th>When</th><th></th></tr>
-          ${warmups.map((w) => h`<tr><td>${plat(w.platform)} <span class="muted">${w.account_label}</span></td>
-            <td><span class="chip ${{ running: 'live', done: 'ok', failed: 'bad' }[w.status] || ''}">${w.status === 'running' ? 'Watching' : w.status[0].toUpperCase() + w.status.slice(1)}</span>
-              ${w.post_id ? h`<span class="muted small"> before a post</span>` : ''}${w.error ? h`<div class="muted small">${w.error}</div>` : ''}</td>
-            <td class="num">${w.watched}</td><td class="num">${w.liked}</td><td class="muted">${ago(w.started_at || w.created_at)}</td>
-            <td>${['running', 'queued'].includes(w.status) && !w.post_id ? h`<button data-act="cancelWarmup" data-id="${w.id}">Stop</button>` : ''}</td></tr>`)}
-        </table></div>` : ''}
-      </div>`,
   },
 
   settings: {
@@ -460,21 +463,56 @@ function head(title, sub, action) {
   return h`<div class="head"><div class="grow"><h1>${title}</h1>${sub ? h`<p class="muted">${sub}</p>` : ''}</div>${action || ''}</div>`;
 }
 
-function postTable(posts, actions) {
+function postTable(posts) {
   return h`<table class="table">
-    <tr><th>Video</th><th>Where</th><th>Status</th><th class="num">Views</th><th>When</th>${actions ? h`<th></th>` : ''}</tr>
+    <tr><th>Where</th><th>Sent as</th><th>Status</th><th class="num">Views</th><th class="num">Likes</th><th>When</th><th></th></tr>
     ${posts.map((p) => h`<tr>
-      <td><div class="row" style="flex-wrap:nowrap">${thumb(p.video_id, p.has_thumb)}
-        <button class="link truncate" style="max-width:220px;display:block;text-align:left" data-act="postDetail" data-id="${p.id}"><b>${p.video_title || p.original_name}</b></button></div></td>
-      <td>${plat(p.platform)}<div class="muted small">${p.account_label}</div></td>
+      <td><button class="link" data-act="postDetail" data-id="${p.id}">${plat(p.platform)}</button><div class="muted small">${p.account_label}</div></td>
+      <td>${KIND[p.kind] || p.kind}</td>
       <td>${statusChip(p)}${p.dry_run && ACTIVE.includes(p.status) ? h` <span class="chip">dry run</span>` : ''}
         ${p.progress ? h`<div class="muted small">${p.progress}</div>` : ''}
         ${p.error && !ACTIVE.includes(p.status) ? h`<div class="muted small truncate" style="max-width:280px" title="${p.error}">${p.error}</div>` : ''}</td>
       <td class="num">${p.status === 'published' ? compact(p.views) : ''}</td>
+      <td class="num">${p.status === 'published' ? compact(p.likes) : ''}</td>
       <td class="muted nowrap">${p.post_url ? h`<a href="${p.post_url}" target="_blank" rel="noopener">View post</a><br>` : ''}${ago(p.finished_at || p.started_at || p.created_at)}</td>
-      ${actions ? h`<td><div class="row" style="justify-content:flex-end;flex-wrap:nowrap">${postActions(p)}</div></td>` : ''}
+      <td><div class="row" style="justify-content:flex-end;flex-wrap:nowrap">${postActions(p)}</div></td>
     </tr>`)}
   </table>`;
+}
+
+// One campaign with its posts underneath. Busy and new campaigns start open.
+function campaignCard(c, index) {
+  const count = (fn) => c.posts.filter(fn).length;
+  const groups = [
+    ['live', 'in progress', count((p) => ACTIVE.includes(p.status))],
+    ['ok', 'published', count((p) => p.status === 'published')],
+    ['ok', 'dry run OK', count((p) => p.status === 'dry_run_ok')],
+    ['warn', 'to check', count((p) => ['unconfirmed', 'needs_login'].includes(p.status))],
+    ['bad', 'failed', count((p) => p.status === 'failed')],
+    ['', 'canceled', count((p) => p.status === 'canceled')],
+  ].filter((g) => g[2]);
+  const busy = c.posts.some((p) => ACTIVE.includes(p.status) || ATTENTION.includes(p.status));
+  const open = state.campOpen.has(c.id) ? state.campOpen.get(c.id) : busy || index < 2;
+  const kinds = [...new Set(c.posts.map((p) => KIND[p.kind]))].join(' + ') || 'No posts';
+  const dry = count((p) => p.status === 'dry_run_ok');
+  const failed = count((p) => ['failed', 'canceled', 'needs_login'].includes(p.status));
+  return h`<details class="card camp" data-campaign="${c.id}" ${open ? new Raw('open') : ''}>
+    <summary>
+      ${postThumb(c.video_id, c.has_thumb, !c.video_id)}
+      <span class="grow name"><b class="truncate">${c.name}</b>
+        <span class="muted small">${kinds} · ${c.posts.length} account${c.posts.length === 1 ? '' : 's'} · ${c.scheduled_at && parseTime(c.scheduled_at) > new Date() ? `scheduled for ${parseTime(c.scheduled_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : `started ${ago(c.created_at)}`}</span></span>
+      <span class="row chips">${groups.map(([tone, label, n]) => h`<span class="chip ${tone}">${n} ${label}</span>`)}</span>
+      ${c.totals.posts ? h`<span class="stat"><b>${compact(c.totals.views)}</b><span class="muted small">views</span></span>` : ''}
+    </summary>
+    ${c.posts.length ? h`<div class="table-wrap">${postTable(c.posts)}</div>` : h`<p class="muted">Every post of this campaign was removed.</p>`}
+    <div class="row foot">
+      ${dry ? h`<button class="primary" data-act="campaignRetry" data-id="${c.id}" data-only="dry">Post ${dry === 1 ? 'it' : `all ${dry}`} for real</button>` : ''}
+      ${failed ? h`<button data-act="campaignRetry" data-id="${c.id}" data-only="failed">Retry ${failed} that did not go out</button>` : ''}
+      ${count((p) => ACTIVE.includes(p.status)) ? h`<button data-act="campaignCancel" data-id="${c.id}">Cancel what is left</button>` : ''}
+      ${c.totals.posts ? h`<button data-act="refreshCampaign" data-id="${c.id}">Collect numbers</button>` : ''}
+      <button class="danger right" data-act="removeCampaign" data-id="${c.id}" data-name="${c.name}">Remove campaign</button>
+    </div>
+  </details>`;
 }
 
 function postActions(p) {
@@ -486,7 +524,7 @@ function postActions(p) {
 }
 
 function lineChart(points) {
-  if (points.length < 2) return h`<p class="muted">The chart fills in after analytics have been read at two different times (hourly at first, then daily).</p>`;
+  if (points.length < 2) return h`<p class="muted">The chart fills in after analytics have been collected at two different times.</p>`;
   const W = 800, H = 180, L = 46, B = 24, T = 10;
   const max = Math.max(1, ...points.map((p) => p.views));
   const x = (i) => L + (i / (points.length - 1)) * (W - L - 8);
@@ -521,7 +559,7 @@ function renderAuth() {
   </div></div>`.s;
 }
 
-const NAV = [['home', 'Home'], ['library', 'Videos'], ['upload', 'Upload'], ['queue', 'Queue'], ['analytics', 'Analytics'], ['warmup', 'Warm-up'], ['accounts', 'Accounts']];
+const NAV = [['home', 'Home'], ['campaigns', 'Campaigns'], ['analytics', 'Analytics'], ['library', 'Videos'], ['accounts', 'Accounts']];
 
 function renderShell(body) {
   app.innerHTML = h`<div class="shell">
@@ -531,7 +569,7 @@ function renderShell(body) {
         ${state.projects.map((p) => h`<option value="${p.id}" ${p.id === state.projectId ? new Raw('selected') : ''}>${p.name}</option>`)}
         <option value="new">+ New project…</option>
       </select>
-      <nav class="nav" aria-label="Main">${NAV.map(([key, label]) => h`<a href="#/${key}" class="${state.route === key ? 'on' : ''}">${label}${key === 'queue' && state.activeCount ? h`<span class="count">${state.activeCount}</span>` : ''}</a>`)}</nav>
+      <nav class="nav" aria-label="Main">${NAV.map(([key, label]) => h`<a href="#/${key}" class="${state.route === key || (key === 'campaigns' && state.route === 'new') ? 'on' : ''}">${label}${key === 'campaigns' && state.activeCount ? h`<span class="count">${state.activeCount}</span>` : ''}</a>`)}</nav>
       <details class="menu">
         <summary aria-label="Your account" title="${state.user.name}">${(state.user.name || '?').trim().charAt(0).toUpperCase()}</summary>
         <div class="pop">
@@ -561,7 +599,7 @@ function homeSide({ posts, accounts, analytics }) {
     <div class="tiles two">
       <div class="card tile"><b>${num(analytics.totals.posts)}</b><span class="muted">Published</span></div>
       <div class="card tile"><b>${compact(analytics.totals.views)}</b><span class="muted">Views</span></div>
-      <div class="card tile"><b>${num(active)}</b><span class="muted">In the queue</span></div>
+      <div class="card tile"><b>${num(active)}</b><span class="muted">Posting now</span></div>
       <div class="card tile"><b>${num(attention)}</b><span class="muted">Need attention</span></div>
     </div>
     <div class="card">
@@ -570,18 +608,18 @@ function homeSide({ posts, accounts, analytics }) {
         : h`<p class="muted" style="margin:0">None yet. <a href="#/accounts">Add an account</a> to start posting.</p>`}
     </div>
     <div class="card">
-      <div class="row"><h2 class="grow">Recent posts</h2><a href="#/queue">Queue</a></div>
+      <div class="row"><h2 class="grow">Recent posts</h2><a href="#/campaigns">Campaigns</a></div>
       ${posts.length ? h`<div class="mini-list">${posts.slice(0, 6).map((p) => h`<button class="mini-row" data-act="postDetail" data-id="${p.id}">
-          ${thumb(p.video_id, p.has_thumb)}
-          <span class="grow"><b class="truncate">${p.video_title || p.original_name}</b><span class="muted small">${platform(p.platform).name} · ${ago(p.finished_at || p.started_at || p.created_at)}</span></span>
+          ${postThumb(p.video_id, p.has_thumb, p.kind === 'text')}
+          <span class="grow"><b class="truncate">${p.campaign_name}</b><span class="muted small">${platform(p.platform).name} · ${KIND[p.kind]} · ${ago(p.finished_at || p.started_at || p.created_at)}</span></span>
           ${statusChip(p)}</button>`)}</div>`
-        : h`<p class="muted" style="margin:0">Nothing uploaded yet.</p>`}
+        : h`<p class="muted" style="margin:0">Nothing posted yet. <a href="#/new">Start a campaign</a>.</p>`}
     </div>`;
 }
 
 const SUGGESTIONS = [
   'Make a 20-second video introducing this project',
-  'Post my newest video to every account as a dry run',
+  'Start a dry-run campaign with my newest video on every account',
   'How are my published posts doing?',
 ];
 
@@ -622,8 +660,7 @@ function chatItem(item) {
         <span class="grow"><b class="truncate">${item.video.title}</b><span class="muted small truncate" title="${r.file || ''}">${duration(item.video.duration)} · saved to ${r.file || 'the project folder'}</span></span>
         <button data-act="previewVideo" data-id="${item.video.id}" data-title="${item.video.title}">Watch</button>
         <button data-act="editVideo" data-id="${item.video.id}">Edit text</button></div>` : ''}
-    ${item.name === 'start_upload' && item.state === 'done' ? h`<span class="muted small">${r.queuedPosts} post${r.queuedPosts === 1 ? '' : 's'} ${r.dryRun ? 'queued as a dry run' : 'queued'}: ${(r.accounts || []).join(', ')}. <a href="#/queue">Watch the queue</a></span>` : ''}
-    ${item.name === 'start_warmup' && item.state === 'done' ? h`<span class="muted small">${(r.started || []).join(', ')}. <a href="#/warmup">See sessions</a></span>` : ''}
+    ${item.name === 'start_campaign' && item.state === 'done' ? h`<span class="muted small">${r.queuedPosts} post${r.queuedPosts === 1 ? '' : 's'} ${r.dryRun ? 'started as a dry run' : 'started'}: ${(r.posts || []).join('; ')}. <a href="#/campaigns">See the campaign</a></span>` : ''}
   </div>`;
 }
 
@@ -711,7 +748,8 @@ async function refreshActiveCount() {
 }
 
 function readRoute() {
-  const key = location.hash.replace(/^#\//, '');
+  let key = location.hash.replace(/^#\//, '');
+  key = { queue: 'campaigns', upload: 'new', warmup: 'campaigns' }[key] || key;
   state.route = views[key] ? key : 'home';
 }
 
@@ -807,13 +845,13 @@ function videoDialog(video, texts) {
 function postDialog({ post, logs, metrics }) {
   const latest = metrics.at(-1);
   openDialog(h`
-    <div class="row"><div class="grow"><h2 style="margin:0">${post.video_title || post.original_name}</h2>
-      <span class="muted">${plat(post.platform)} · ${post.account_label} · ${post.batch_name}</span></div>
+    <div class="row"><div class="grow"><h2 style="margin:0">${post.campaign_name}</h2>
+      <span class="muted">${plat(post.platform)} · ${post.account_label} · ${KIND[post.kind] || post.kind}</span></div>
       ${statusChip(post)}<button data-act="closeDialog">Close</button></div>
     ${post.error ? h`<div class="note warn">${post.error}</div>` : ''}
     ${post.status === 'unconfirmed' ? h`<div class="card fields">
       <b>Did this post go out?</b>
-      <span class="muted">Open the account and look. Retrying without checking could post the video twice.</span>
+      <span class="muted">Open the account and look. Retrying without checking could post it twice.</span>
       <form class="row" data-submit="resolvePost" data-id="${post.id}"><input class="grow" style="width:auto" name="postUrl" placeholder="Link to the post (optional)">
         <button class="primary">Yes, mark as published</button></form>
       <div><button data-act="markFailed" data-id="${post.id}">No, it did not post</button></div></div>` : ''}
@@ -824,6 +862,7 @@ function postDialog({ post, logs, metrics }) {
       ${latest ? h`<div class="row">${['views', 'likes', 'comments', 'shares', 'saves'].filter((k) => latest[k] != null).map((k) => h`<span><b>${num(latest[k])}</b> <span class="muted">${k}</span></span>`)}
         <span class="muted small right">read ${ago(latest.captured_at)}${latest.source === 'ai' ? ' by AI' : ''} · ${metrics.length} reading${metrics.length === 1 ? '' : 's'}</span></div>` : h`<span class="muted">No numbers read yet.</span>`}
     </div>` : ''}
+    ${post.kind === 'image' && post.has_picture ? h`<div><h3>Picture</h3><img class="frame" src="/api/campaigns/${post.campaign_id}/picture" alt="The picture taken from the video"></div>` : ''}
     <div><h3>Text used</h3>${post.title ? h`<div class="pre" style="margin-bottom:6px"><b>${post.title}</b></div>` : ''}<div class="pre">${post.caption || '(none)'}</div></div>
     <div><h3>Steps${post.ai_calls ? ` · ${post.ai_calls} AI assist call${post.ai_calls === 1 ? '' : 's'}` : ''}</h3>
       <div class="log">${logs.length ? logs.map((l) => h`<div class="${l.level}">${parseTime(l.at).toLocaleTimeString()}  ${l.message}</div>`) : 'Not started yet.'}</div></div>
@@ -846,11 +885,44 @@ const actions = {
     render();
   },
   queueFilter: ({ key }) => { state.queueFilter = key; render(); },
-  tickAll({ name }, el) {
-    const boxes = [...el.closest('form').querySelectorAll(`input[name="${name}"]:not(:disabled)`)];
-    const on = boxes.some((b) => !b.checked);
-    boxes.forEach((b) => { b.checked = on; });
-    changes.composeSummary(null, el.closest('form'));
+  newCampaign() { state.newVideoId = null; location.hash = '#/new'; },
+  campaignFor({ id }) { state.newVideoId = Number(id); location.hash = '#/new'; },
+  // Fills the campaign's text from the chosen video again, replacing what was typed.
+  videoText(_, el) {
+    const form = el.closest('form');
+    delete form.dataset.edited;
+    delete form.dataset.filledFor;
+    changes.campaignForm(null, form);
+  },
+  tickTargets(_, el) {
+    const form = el.closest('form');
+    const boxes = [...form.querySelectorAll('.target input[type=checkbox]:not(:disabled)')];
+    const all = boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !all; });
+    changes.campaignForm(boxes[0] || null, form);
+  },
+  async campaignRetry({ id, only }) {
+    const { started } = await api('POST', `/campaigns/${id}/retry`, { only: only === 'failed' ? 'failed' : 'dry_run_ok' });
+    toast(`${started} post${started === 1 ? '' : 's'} started.`);
+    await refreshActiveCount();
+    render();
+  },
+  async campaignCancel({ id }) { await api('POST', `/campaigns/${id}/cancel`); render(); },
+  async refreshCampaign({ id }, el) {
+    el.disabled = true;
+    const { started } = await api('POST', `/campaigns/${id}/metrics`);
+    toast(started ? `Collecting numbers for ${started} post${started === 1 ? '' : 's'}…` : 'No published post with a link to read yet.');
+  },
+  removeCampaign({ id, name }) {
+    openDialog(h`<h2 style="margin:0">Remove "${name}"?</h2>
+      <p class="muted">This removes the campaign, its posts and their numbers from ReelPilot. Nothing is deleted on the platforms: posts that went out stay up.</p>
+      <div class="row"><button class="danger" data-act="removeCampaignNow" data-id="${id}">Remove campaign</button><button data-act="closeDialog">Keep it</button></div>`);
+  },
+  async removeCampaignNow({ id }) {
+    await api('DELETE', `/campaigns/${id}`);
+    dialog.close();
+    await refreshActiveCount();
+    render();
   },
 
   // projects
@@ -973,8 +1045,7 @@ const actions = {
     toast(started ? `Reading ${started} post${started === 1 ? '' : 's'}. Numbers update as they come in.` : 'No published posts with a link yet.');
   },
 
-  // warm-up and settings
-  async cancelWarmup({ id }) { await api('POST', `/warmups/${id}/cancel`); },
+  // settings
   async removeKey({ id, label }) {
     if (!confirm(`Remove the saved key "${label}"?`)) return;
     state.user = (await api('DELETE', `/settings/keys/${id}`)).user;
@@ -1058,28 +1129,27 @@ const submits = {
     toast('Saved.');
     render();
   },
-  async startBatch(data, form) {
-    const ids = (name) => [...form.querySelectorAll(`input[name="${name}"]:checked`)].map((b) => Number(b.value));
-    const body = {
-      videoIds: ids('videoIds'),
-      accountIds: ids('accountIds'),
+  async startCampaign(data, form) {
+    const targets = [...form.querySelectorAll('.target')]
+      .filter((row) => row.querySelector('input[type=checkbox]').checked)
+      .map((row) => ({ accountId: Number(row.querySelector('input[type=checkbox]').value), kind: row.querySelector('select').value }));
+    const { postIds } = await api('POST', `/projects/${pid()}/campaigns`, {
+      name: data.name,
+      videoId: data.content === 'video' ? Number(data.videoId) : null,
+      title: data.title, description: data.description, hashtags: data.hashtags,
+      pictureAt: targets.some((t) => t.kind === 'image') ? Number(data.pictureAt) : null,
+      targets,
       dryRun: !!data.dryRun,
-      warmupMinutes: Number(data.warmupMinutes) || 0,
       scheduledAt: data.scheduledAt ? new Date(data.scheduledAt).toISOString() : null,
-    };
-    const { postIds } = await api('POST', `/projects/${pid()}/batches`, body);
-    toast(`${postIds.length} post${postIds.length === 1 ? '' : 's'} added to the queue.`);
+    });
+    toast(`Campaign started: ${postIds.length} post${postIds.length === 1 ? '' : 's'}.`);
+    state.newVideoId = null;
     await refreshActiveCount();
-    location.hash = '#/queue';
+    location.hash = '#/campaigns';
   },
   async resolvePost(data, form) {
     await api('PATCH', `/posts/${form.dataset.id}`, { status: 'published', postUrl: data.postUrl });
     actions.postDetail({ id: form.dataset.id });
-  },
-  async startWarmup(data) {
-    await api('POST', `/accounts/${data.accountId}/warmups`, { minutes: Number(data.minutes), likeChance: Number(data.likePercent) / 100, maxLikes: Number(data.maxLikes) });
-    toast('Warm-up started. A Chrome window opens for it.');
-    render();
   },
   async saveAi(data) {
     state.user = (await api('PUT', '/settings/ai', { enabled: !!data.enabled })).user;
@@ -1169,19 +1239,64 @@ const changes = {
     toast(`Added ${videos.length} video${videos.length === 1 ? '' : 's'}. Open "Edit text" to write captions.`);
     render();
   },
-  composeSummary(_, form) {
-    const count = (name) => form.querySelectorAll(`input[name="${name}"]:checked`).length;
-    const v = count('videoIds');
-    const a = count('accountIds');
-    const dry = form.querySelector('[name=dryRun]').checked;
-    const when = form.querySelector('[name=scheduledAt]').value;
-    $('#compose-summary').textContent = v && a
-      ? `${v} video${v === 1 ? '' : 's'} × ${a} account${a === 1 ? '' : 's'} = ${v * a} post${v * a === 1 ? '' : 's'}`
-      : !v && a ? `Going to ${a} account${a === 1 ? '' : 's'}. Now pick at least one video.`
-      : 'Pick at least one video and one account.';
+  async analyticsEvery(el) {
+    await api('PUT', '/settings/analytics', { everyHours: Number(el.value) });
+    toast(Number(el.value) ? 'Analytics schedule saved.' : 'Automatic analytics turned off.');
+    render();
+  },
+  // Keeps the new-campaign form consistent: which formats each account can take,
+  // the text that comes with the chosen video, the picture preview and the summary.
+  campaignForm(el, form) {
+    const field = (name) => form.querySelector(`[name="${name}"]`);
+    const mode = form.querySelector('[name=content]:checked').value;
+    const video = mode === 'video' ? state.data.videos.find((v) => v.id === Number(form.querySelector('[name=videoId]:checked')?.value)) : null;
+    $('#video-pick').hidden = mode !== 'video';
+    $('#video-text').hidden = !video;
+
+    // The video's saved text comes along until something is typed.
+    if (el && ['title', 'description', 'hashtags'].includes(el.name)) form.dataset.edited = '1';
+    if (video && !form.dataset.edited && form.dataset.filledFor !== String(video.id)) {
+      field('title').value = video.title || '';
+      field('description').value = video.description || '';
+      field('hashtags').value = video.hashtags || '';
+      form.dataset.filledFor = String(video.id);
+    }
+    if (video && form.dataset.pictureFor !== String(video.id)) {
+      field('pictureAt').value = Math.min(1, (video.duration || 2) / 2);
+      if (video.duration) field('pictureAt').max = Math.floor(video.duration * 2) / 2;
+      form.dataset.pictureFor = String(video.id);
+    }
+
+    const reset = !el || el.name === 'content';
+    const sent = {};
+    for (const row of form.querySelectorAll('.target')) {
+      const box = row.querySelector('input[type=checkbox]');
+      const select = row.querySelector('select');
+      const allowed = row.dataset.kinds.split(',').filter((k) => (video ? true : k === 'text'));
+      const usable = row.dataset.connected === '1' && allowed.length > 0;
+      for (const option of select.options) option.disabled = !allowed.includes(option.value);
+      if (reset || !allowed.includes(select.value)) select.value = allowed[0] || select.value;
+      if (reset) box.checked = usable;
+      if (!usable) box.checked = false;
+      box.disabled = !usable;
+      select.disabled = !box.checked;
+      row.querySelector('.why').textContent = row.dataset.connected !== '1' ? ' · connect it first' : allowed.length ? '' : ' · takes no text-only posts';
+      if (box.checked) sent[select.value] = (sent[select.value] || 0) + 1;
+    }
+
+    const row = $('#picture-row');
+    row.hidden = !sent.image;
+    if (sent.image && video) {
+      const src = `/api/videos/${video.id}/frame?t=${Number(field('pictureAt').value) || 0}`;
+      if ($('#picture-preview').getAttribute('src') !== src) $('#picture-preview').src = src;
+    }
+
+    const total = Object.values(sent).reduce((n, v) => n + v, 0);
+    const parts = Object.entries(sent).map(([k, n]) => `${KIND[k]} to ${n} account${n === 1 ? '' : 's'}`);
+    $('#compose-summary').textContent = total ? parts.join(' · ') : 'Pick at least one account.';
     const go = $('#compose-go');
-    go.disabled = !(v && a);
-    go.textContent = dry ? 'Start dry run' : when ? 'Schedule upload' : 'Start upload';
+    go.disabled = !total;
+    go.textContent = field('dryRun').checked ? 'Start dry run' : field('scheduledAt').value ? 'Schedule campaign' : 'Start campaign';
   },
 };
 
@@ -1214,6 +1329,12 @@ document.addEventListener('keydown', (e) => {
     if (!$('#chat-send').disabled) e.target.form.requestSubmit();
   }
 });
+
+// Remember which campaigns are open, so live updates do not fold them back.
+document.addEventListener('toggle', (e) => {
+  const id = Number(e.target.dataset?.campaign);
+  if (id) state.campOpen.set(id, e.target.open);
+}, true);
 
 // The account menu closes when you click anywhere else.
 document.addEventListener('click', (e) => {

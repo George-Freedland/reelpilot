@@ -1,8 +1,45 @@
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
 
 export const db = new Database(path.join(DATA_DIR, 'reelpilot.db'));
+
+const hasTable = (name) => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+
+// A post is one piece of a campaign going to one account, as a video, a
+// picture or text only.
+const postsTable = (name) => `
+CREATE TABLE IF NOT EXISTS ${name} (
+  id INTEGER PRIMARY KEY,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  video_id INTEGER REFERENCES videos(id) ON DELETE SET NULL,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'video',           -- video | image | text
+  title TEXT NOT NULL DEFAULT '',
+  caption TEXT NOT NULL DEFAULT '',
+  -- queued | uploading | published | dry_run_ok | unconfirmed | needs_login | failed | canceled
+  status TEXT NOT NULL DEFAULT 'queued',
+  progress TEXT NOT NULL DEFAULT '',
+  dry_run INTEGER NOT NULL DEFAULT 0,
+  scheduled_at TEXT,
+  post_url TEXT,
+  error TEXT,
+  has_shot INTEGER NOT NULL DEFAULT 0,
+  ai_calls INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  started_at TEXT,
+  finished_at TEXT,
+  metrics_checked_at TEXT
+);`;
+const POST_INDEXES = `
+CREATE INDEX IF NOT EXISTS posts_status ON posts(status);
+CREATE INDEX IF NOT EXISTS posts_project ON posts(project_id);
+CREATE INDEX IF NOT EXISTS posts_campaign ON posts(campaign_id);`;
+const firstRelease = hasTable('batches');   // posts still hang off "batches"; moved to campaigns below
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
@@ -12,6 +49,9 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE COLLATE NOCASE,
   name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
+  -- How often analytics are collected on their own: 0 (off), 1, 12 or 24 hours.
+  metrics_every_hours INTEGER NOT NULL DEFAULT 12,
+  metrics_ran_at TEXT,
   -- AI settings: every user brings their own key and picks their own model.
   ai_enabled INTEGER NOT NULL DEFAULT 0,
   ai_model TEXT NOT NULL DEFAULT 'claude-opus-5-6',
@@ -76,43 +116,23 @@ CREATE TABLE IF NOT EXISTS videos (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS batches (
+-- A campaign is one thing to say (a video, a picture taken from it, or just
+-- text) sent to a chosen set of the project's accounts. Its posts hang off it.
+CREATE TABLE IF NOT EXISTS campaigns (
   id INTEGER PRIMARY KEY,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
+  video_id INTEGER REFERENCES videos(id) ON DELETE SET NULL,
+  title TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  hashtags TEXT NOT NULL DEFAULT '',
+  picture_at REAL,                              -- second of the video the picture is taken from
+  has_picture INTEGER NOT NULL DEFAULT 0,
   dry_run INTEGER NOT NULL DEFAULT 0,
-  warmup_minutes REAL NOT NULL DEFAULT 0,
   scheduled_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
-CREATE TABLE IF NOT EXISTS posts (
-  id INTEGER PRIMARY KEY,
-  batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
-  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
-  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  platform TEXT NOT NULL,
-  title TEXT NOT NULL DEFAULT '',
-  caption TEXT NOT NULL DEFAULT '',
-  -- queued | warming_up | uploading | published | dry_run_ok | unconfirmed | needs_login | failed | canceled
-  status TEXT NOT NULL DEFAULT 'queued',
-  progress TEXT NOT NULL DEFAULT '',
-  dry_run INTEGER NOT NULL DEFAULT 0,
-  warmup_minutes REAL NOT NULL DEFAULT 0,
-  scheduled_at TEXT,
-  post_url TEXT,
-  error TEXT,
-  has_shot INTEGER NOT NULL DEFAULT 0,
-  ai_calls INTEGER NOT NULL DEFAULT 0,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  started_at TEXT,
-  finished_at TEXT,
-  metrics_checked_at TEXT
-);
-CREATE INDEX IF NOT EXISTS posts_status ON posts(status);
-CREATE INDEX IF NOT EXISTS posts_project ON posts(project_id);
+CREATE INDEX IF NOT EXISTS campaigns_project ON campaigns(project_id);
 
 CREATE TABLE IF NOT EXISTS post_logs (
   id INTEGER PRIMARY KEY,
@@ -135,22 +155,6 @@ CREATE TABLE IF NOT EXISTS metrics (
   source TEXT NOT NULL DEFAULT 'page'           -- page | ai
 );
 CREATE INDEX IF NOT EXISTS metrics_post ON metrics(post_id, captured_at);
-
-CREATE TABLE IF NOT EXISTS warmups (
-  id INTEGER PRIMARY KEY,
-  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
-  status TEXT NOT NULL DEFAULT 'queued',        -- queued | running | done | failed | canceled
-  minutes REAL NOT NULL,
-  like_chance REAL NOT NULL DEFAULT 0,
-  max_likes INTEGER NOT NULL DEFAULT 0,
-  watched INTEGER NOT NULL DEFAULT 0,
-  liked INTEGER NOT NULL DEFAULT 0,
-  error TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  started_at TEXT,
-  finished_at TEXT
-);
 
 CREATE TABLE IF NOT EXISTS ai_usage (
   id INTEGER PRIMARY KEY,
@@ -182,6 +186,8 @@ CREATE TABLE IF NOT EXISTS sandbox_posts (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 `);
+
+if (!firstRelease) db.exec(postsTable('posts') + POST_INDEXES);
 
 // --- added after the first release: created or migrated in place ---------------
 
@@ -233,6 +239,8 @@ function addColumn(table, column, type) {
   if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }
 addColumn('users', 'ai_key_id', 'INTEGER');     // the active row in ai_keys
+addColumn('users', 'metrics_every_hours', 'INTEGER NOT NULL DEFAULT 12');
+addColumn('users', 'metrics_ran_at', 'TEXT');
 addColumn('projects', 'video_dir', 'TEXT');     // where videos made in this project are saved
 addColumn('projects', 'style', 'TEXT');         // JSON: default look for videos made here
 
@@ -243,6 +251,40 @@ for (const u of db.prepare('SELECT * FROM users WHERE ai_key_enc IS NOT NULL').a
   ).run(u.id, 'Default', u.ai_key_enc, u.ai_key_hint || '', u.ai_model);
   db.prepare('UPDATE users SET ai_key_id = ?, ai_key_enc = NULL, ai_key_hint = NULL WHERE id = ?').run(lastInsertRowid, u.id);
 }
+
+// Batches become campaigns: one campaign per video that a batch sent out, with
+// its posts, their logs and their numbers kept. A copy of the database is
+// saved first, next to it.
+if (firstRelease) {
+  const copy = path.join(DATA_DIR, `reelpilot-before-campaigns-${new Date().toISOString().slice(0, 10)}.db`);
+  if (!fs.existsSync(copy)) db.exec(`VACUUM INTO '${copy.replace(/'/g, "''")}'`);
+  db.pragma('foreign_keys = OFF');
+  db.transaction(() => {
+    const campaignOf = new Map();
+    const add = db.prepare(`INSERT INTO campaigns (project_id, name, video_id, title, description, hashtags, dry_run, scheduled_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const b of db.prepare('SELECT * FROM batches ORDER BY id').all()) {
+      for (const { video_id: videoId } of db.prepare('SELECT DISTINCT video_id FROM posts WHERE batch_id = ? ORDER BY video_id').all(b.id)) {
+        const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(videoId) || {};
+        const { lastInsertRowid } = add.run(b.project_id, v.title || b.name, v.id ?? null, v.title || '', v.description || '', v.hashtags || '',
+          b.dry_run, b.scheduled_at, b.created_at);
+        campaignOf.set(`${b.id}:${videoId}`, Number(lastInsertRowid));
+      }
+    }
+    db.exec(postsTable('posts_new'));
+    const move = db.prepare(`INSERT INTO posts_new (id, campaign_id, project_id, video_id, account_id, platform, kind, title, caption, status,
+        progress, dry_run, scheduled_at, post_url, error, has_shot, ai_calls, attempts, created_at, started_at, finished_at, metrics_checked_at)
+      VALUES (@id, @campaign_id, @project_id, @video_id, @account_id, @platform, 'video', @title, @caption, @status,
+        @progress, @dry_run, @scheduled_at, @post_url, @error, @has_shot, @ai_calls, @attempts, @created_at, @started_at, @finished_at, @metrics_checked_at)`);
+    for (const x of db.prepare('SELECT * FROM posts ORDER BY id').all()) {
+      move.run({ ...x, campaign_id: campaignOf.get(`${x.batch_id}:${x.video_id}`), status: x.status === 'warming_up' ? 'queued' : x.status });
+    }
+    db.exec(`DROP TABLE posts; ALTER TABLE posts_new RENAME TO posts; ${POST_INDEXES} DROP TABLE batches;`);
+  })();
+  db.pragma('foreign_keys = ON');
+}
+// Feed warm-up was removed; its records go with it.
+db.exec('DROP TABLE IF EXISTS warmups');
 
 // A chat that was mid-reply when the server stopped goes back to waiting for you.
 db.prepare(`UPDATE chats SET status = 'idle' WHERE status = 'running'`).run();
@@ -256,7 +298,6 @@ db.prepare(`
       ELSE error END
   WHERE status IN ('uploading', 'warming_up')
 `).run();
-db.prepare(`UPDATE warmups SET status = 'failed', error = 'Interrupted by a restart' WHERE status IN ('running', 'queued')`).run();
 
 export const now = () => new Date().toISOString();
 

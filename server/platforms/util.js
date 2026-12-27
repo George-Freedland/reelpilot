@@ -38,23 +38,6 @@ export const clean = (m) => {
   return out;
 };
 
-/** Clicks the first match of `selector` that is actually inside the viewport. */
-export async function clickInViewport(page, selector) {
-  return page.evaluate((sel) => {
-    const vh = window.innerHeight;
-    for (const el of document.querySelectorAll(sel)) {
-      const r = el.getBoundingClientRect();
-      const mid = r.top + r.height / 2;
-      if (r.width > 0 && mid > 0 && mid < vh) {
-        const target = el.closest('button, [role="button"], a') || el;
-        target.click();
-        return true;
-      }
-    }
-    return false;
-  }, selector);
-}
-
 /** The post links showing on a profile page, newest first as the site lists them. */
 export async function profileLinks(page, url, selector, { timeout = 15000 } = {}) {
   try {

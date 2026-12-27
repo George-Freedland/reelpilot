@@ -8,11 +8,11 @@ import { emit } from './events.js';
 import * as llm from './llm.js';
 import { platforms } from './platforms/index.js';
 import { normalizeStoryboard, normalizeStyle, renderVideo, ANIMATIONS, FONTS, FORMATS } from './studio/render.js';
-import { addVideo, createBatch, createWarmup, planBatch, slugify, videoFolder } from './library.js';
+import { addVideo, createCampaign, planCampaign, KIND_NAMES, slugify, videoFolder } from './library.js';
 
 // The assistant on the Home page: a chat that works inside one project. It can
 // make videos (saved in the project's video folder and added to its library)
-// and start uploads and warm-ups on that project's accounts.
+// and start campaigns on that project's accounts.
 //
 // It runs on the user's own API key. The conversation is stored exactly as it
 // is sent and is only ever appended to; the system prompt is fixed when a chat
@@ -94,42 +94,33 @@ export const TOOLS = [
     input_schema: style,
   },
   {
-    name: 'start_upload',
-    description: 'Queue library videos for posting to this project\'s accounts. A real upload publishes on the person\'s accounts, so the app shows them an approve/decline card first and this call waits for their answer. A dry run goes through every step on the real site and stops before the final post button; it needs no approval.',
+    name: 'start_campaign',
+    description: 'Start a campaign: send one thing to this project\'s accounts. Usually that is a library video with its text. It can also go out as a picture taken from the video, or as text only (X and LinkedIn take text-only posts; Instagram, TikTok and YouTube do not). A real campaign publishes on the person\'s accounts, so the app shows them an approve/decline card first and this call waits for their answer. A dry run goes through every step on the real site and stops before the final post button; it needs no approval.',
     input_schema: {
       type: 'object',
       properties: {
-        videoIds: { type: 'array', items: { type: 'integer' } },
-        accountIds: { type: 'array', items: { type: 'integer' }, description: 'Leave out to post to every connected account in the project.' },
+        videoId: { type: 'integer', description: 'The library video. Leave out for a text-only campaign.' },
+        format: { type: 'string', enum: ['video', 'picture', 'text'], description: 'How it goes out. Default: video when there is a video, text otherwise.' },
+        title: { type: 'string', description: 'Leave out to use the video\'s title.' },
+        description: { type: 'string', description: 'The body of the post. Leave out to use the video\'s description.' },
+        hashtags: { type: 'string', description: 'Leave out to use the video\'s hashtags.' },
+        pictureAt: { type: 'number', description: 'For a picture: the second of the video the picture is taken from.' },
+        accountIds: { type: 'array', items: { type: 'integer' }, description: 'Leave out to send to every connected account in the project that takes this format.' },
+        name: { type: 'string', description: 'A short name for the campaign. Leave out to use the title.' },
         dryRun: { type: 'boolean' },
-        warmupMinutes: { type: 'number', description: 'Minutes to spend watching the feed on each account before its first post, 0 to 20. Default 0.' },
         scheduledAt: { type: 'string', description: 'ISO 8601 time to start at. Leave out to start now.' },
       },
-      required: ['videoIds', 'dryRun'],
-    },
-  },
-  {
-    name: 'start_warmup',
-    description: 'Open the short-video feed as an account and watch for a few minutes, optionally liking a few clips, before a post goes out. Works on Instagram, TikTok and YouTube. The app shows the person an approve/decline card first.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        accountIds: { type: 'array', items: { type: 'integer' } },
-        minutes: { type: 'number', description: '0.5 to 20. Default 3.' },
-        likePercent: { type: 'number', description: 'Chance of liking each clip, 0 to 50. Default 0 (watch only).' },
-        maxLikes: { type: 'integer', description: '0 to 10. Default 3 when likePercent is above 0.' },
-      },
-      required: ['accountIds'],
+      required: ['dryRun'],
     },
   },
   {
     name: 'get_queue',
-    description: 'Read the most recent posts in this project with their status (queued, uploading, published, failed and so on), any error, and the link once published.',
+    description: 'Read the most recent posts in this project, each with its campaign and its status (queued, uploading, published, failed and so on), any error, and the link once published.',
     input_schema: { type: 'object', properties: { limit: { type: 'integer', description: 'Default 20.' } } },
   },
   {
     name: 'get_analytics',
-    description: 'Read the latest views, likes, comments and shares for this project\'s published posts, in total, by platform and by video.',
+    description: 'Read the latest views, likes, comments and shares for this project\'s published posts, in total, by platform and by campaign.',
     input_schema: { type: 'object', properties: {} },
   },
 ];
@@ -140,14 +131,13 @@ const LABELS = {
   create_video: 'Making a video',
   update_video_text: 'Updating post text',
   save_style: 'Saving the project look',
-  start_upload: 'Starting an upload',
-  start_warmup: 'Starting a warm-up',
-  get_queue: 'Checking the queue',
+  start_campaign: 'Starting a campaign',
+  get_queue: 'Checking the campaigns',
   get_analytics: 'Reading analytics',
 };
 
-/** Real posting and feed activity happen on the person's accounts, so they confirm each one. */
-const needsApproval = (call) => (call.name === 'start_upload' && call.input?.dryRun !== true) || call.name === 'start_warmup';
+/** Real posting happens on the person's accounts, so they confirm each campaign. */
+const needsApproval = (call) => call.name === 'start_campaign' && call.input?.dryRun !== true;
 
 function systemPrompt(project) {
   return `You are the assistant built into ReelPilot, a local app that makes short videos and posts them to a person's social accounts through their own signed-in browser.
@@ -158,7 +148,7 @@ What your tools do:
 - get_project, list_videos, get_queue and get_analytics read the project. Account ids, video ids and file names come from these; read before you use one.
 - create_video renders a storyboard of text scenes into an MP4 in the project's video folder and adds it to the library. Pictures and music can be used when the person has put the files in that folder.
 - update_video_text and save_style change saved text and the project's default look.
-- start_upload and start_warmup act on the person's real accounts. The app shows them an approve or decline card, so call the tool when they have asked for it rather than asking again in text. A dry run needs no approval and is the safe way to check a platform still works.
+- start_campaign posts on the person's real accounts: a video, a picture taken from a video, or text only. The app shows them an approve or decline card, so call the tool when they have asked for it rather than asking again in text. A dry run needs no approval and is the safe way to check a platform still works.
 
 Making videos people watch to the end:
 - The first scene is the hook: one plain claim or question in a few words. One idea per scene, then a last scene that says what to do next.
@@ -167,9 +157,9 @@ Making videos people watch to the end:
 - Keep the project's saved look unless they ask for a change. When they settle on a new look, save it.
 - Write the title, description and hashtags that go out with the post as well, in the same voice.
 
-When the person asks to post without saying where, leave accountIds out so it goes to every connected account in this project. If an account they want is not connected, say so; they connect accounts on the Accounts page.
+When the person asks to post without saying where, leave accountIds out so it goes to every connected account in this project that takes that format. If an account they want is not connected, say so; they connect accounts on the Accounts page.
 
-Write short, plain replies. After a tool finishes, say in a sentence or two what happened and what comes next. The app already shows a card for each video and each upload, so do not repeat file paths or lists the person can see.`;
+Write short, plain replies. After a tool finishes, say in a sentence or two what happened and what comes next. The app already shows a card for each video and each campaign, so do not repeat file paths or lists the person can see.`;
 }
 
 // --- chats ------------------------------------------------------------------------
@@ -411,7 +401,7 @@ const savedStyle = (project) => {
 const int = (v, fallback, min, max) => Math.max(min, Math.min(max, Number.isFinite(Number(v)) ? Math.round(Number(v)) : fallback));
 const accountLine = (a) => ({
   id: a.id, platform: platforms[a.platform]?.name || a.platform, name: a.label, handle: a.handle || null,
-  connected: a.status === 'connected', canWarmUp: !!platforms[a.platform]?.feed,
+  connected: a.status === 'connected', takes: (platforms[a.platform]?.kinds || ['video']).map((k) => (k === 'image' ? 'picture' : k)),
 });
 
 const TOOL_RUNNERS = {
@@ -488,40 +478,24 @@ const TOOL_RUNNERS = {
     return { savedLook: look };
   },
 
-  start_upload(chat, input) {
+  async start_campaign(chat, input) {
     const project = projectOf(chat);
-    const out = createBatch(project, {
-      videoIds: input.videoIds, accountIds: input.accountIds, allConnected: !input.accountIds?.length,
-      dryRun: input.dryRun === true, warmupMinutes: input.warmupMinutes, scheduledAt: input.scheduledAt,
-    });
+    const out = await createCampaign(project, campaignInput(input));
     return {
-      queuedPosts: out.postIds.length, postIds: out.postIds, dryRun: out.dryRun, scheduledAt: out.scheduledAt,
-      videos: out.videos.map((v) => v.title), accounts: out.accounts.map((a) => `${platforms[a.platform].name} (${a.label})`),
-      note: 'The posts are in the queue and run one account at a time. Use get_queue later to see how they went.',
+      campaignId: out.campaignId, campaign: out.name, queuedPosts: out.postIds.length, postIds: out.postIds, dryRun: out.dryRun, scheduledAt: out.scheduledAt,
+      posts: out.posts.map((p) => `${platforms[p.account.platform].name} (${p.account.label}): ${KIND_NAMES[p.kind]}`),
+      note: 'The posts are queued and run one account at a time. Use get_queue later to see how they went.',
     };
-  },
-
-  start_warmup(chat, input) {
-    const ids = [...new Set((input.accountIds || []).map(Number))];
-    if (!ids.length) throw new Error('Pick at least one account.');
-    const accounts = ids.map((id) => get('SELECT * FROM accounts WHERE id = ? AND project_id = ?', id, chat.project_id)
-      || raise(new Error(`Account ${id} is not in this project.`)));
-    const likeChance = Math.max(0, Math.min(50, Number(input.likePercent) || 0)) / 100;
-    const started = accounts.map((a) => {
-      const w = createWarmup(a, { minutes: input.minutes, likeChance, maxLikes: likeChance ? input.maxLikes ?? 3 : 0 });
-      return `${platforms[a.platform].name} (${a.label}): ${w.minutes} min`;
-    });
-    return { started };
   },
 
   get_queue(chat, input) {
     return {
       posts: all(
-        `SELECT x.id, x.status, x.platform, x.dry_run, x.error, x.post_url, x.scheduled_at, x.finished_at, v.title, a.label
-         FROM posts x JOIN videos v ON v.id = x.video_id JOIN accounts a ON a.id = x.account_id
+        `SELECT x.id, x.status, x.platform, x.kind, x.dry_run, x.error, x.post_url, x.scheduled_at, x.finished_at, c.id AS campaign_id, c.name AS title, a.label
+         FROM posts x JOIN campaigns c ON c.id = x.campaign_id JOIN accounts a ON a.id = x.account_id
          WHERE x.project_id = ? ORDER BY x.id DESC LIMIT ?`, chat.project_id, int(input.limit, 20, 1, 100),
       ).map((p) => ({
-        postId: p.id, video: p.title, where: `${platforms[p.platform]?.name || p.platform} (${p.label})`, status: p.status,
+        postId: p.id, campaignId: p.campaign_id, campaign: p.title, format: KIND_NAMES[p.kind], where: `${platforms[p.platform]?.name || p.platform} (${p.label})`, status: p.status,
         dryRun: !!p.dry_run, error: p.error || undefined, link: p.post_url || undefined, scheduledAt: p.scheduled_at || undefined, finishedAt: p.finished_at || undefined,
       })),
     };
@@ -529,8 +503,8 @@ const TOOL_RUNNERS = {
 
   get_analytics(chat) {
     const rows = all(
-      `SELECT x.platform, v.id AS video_id, v.title, m.views, m.likes, m.comments, m.shares
-       FROM posts x JOIN videos v ON v.id = x.video_id
+      `SELECT x.platform, c.id AS campaign_id, c.name AS title, m.views, m.likes, m.comments, m.shares
+       FROM posts x JOIN campaigns c ON c.id = x.campaign_id
        LEFT JOIN metrics m ON m.id = (SELECT MAX(id) FROM metrics WHERE post_id = x.id)
        WHERE x.project_id = ? AND x.status = 'published'`, chat.project_id,
     );
@@ -545,41 +519,37 @@ const TOOL_RUNNERS = {
     return {
       totals: tally(rows),
       byPlatform: group('platform', (r) => platforms[r.platform]?.name || r.platform),
-      byVideo: group('video_id', (r) => r.title).sort((a, b) => b.views - a.views).slice(0, 30),
+      byCampaign: group('campaign_id', (r) => r.title).sort((a, b) => b.views - a.views).slice(0, 30),
       note: rows.length ? undefined : 'Nothing has been published from this project yet.',
     };
   },
 };
+
+/** A start_campaign call in the shape the library takes. */
+const campaignInput = (i) => ({
+  name: i.name, videoId: i.videoId, title: i.title, description: i.description, hashtags: i.hashtags, pictureAt: i.pictureAt,
+  kind: { video: 'video', picture: 'image', image: 'image', text: 'text' }[i.format],
+  accountIds: i.accountIds, allConnected: !i.accountIds?.length, dryRun: i.dryRun === true, scheduledAt: i.scheduledAt,
+});
 
 // --- what the page shows ------------------------------------------------------------
 
 function approvalSummary(chat, call) {
   const project = projectOf(chat);
   try {
-    if (call.name === 'start_upload') {
-      const plan = planBatch(project, { ...call.input, allConnected: !call.input?.accountIds?.length });
-      return {
-        title: `Post ${plan.videos.length} video${plan.videos.length === 1 ? '' : 's'} to ${plan.accounts.length} ${project.name} account${plan.accounts.length === 1 ? '' : 's'}`,
-        lines: [
-          `Videos: ${plan.videos.map((v) => v.title).join('; ')}`,
-          `Accounts: ${plan.accounts.map((a) => `${platforms[a.platform].name} (${a.label})`).join(', ')}`,
-          plan.scheduledAt ? `Starts ${new Date(plan.scheduledAt).toLocaleString()}` : 'Starts as soon as you approve',
-          ...(plan.warmup ? [`Warm-up first: ${plan.warmup} min on each account`] : []),
-        ],
-        warning: plan.accounts.some((a) => a.status !== 'connected') ? 'Some of these accounts are not connected; their posts will stop at "Signed out".' : null,
-        approveLabel: 'Approve and post',
-      };
-    }
-    const accounts = (call.input?.accountIds || []).map((id) => get('SELECT * FROM accounts WHERE id = ? AND project_id = ?', Number(id), project.id)).filter(Boolean);
-    const likes = Number(call.input?.likePercent) > 0;
+    const plan = planCampaign(project, campaignInput(call.input || {}));
+    const kinds = [...new Set(plan.posts.map((p) => p.kind))];
     return {
-      title: `Warm up ${accounts.length} ${project.name} account${accounts.length === 1 ? '' : 's'}`,
+      title: `Post ${kinds.length === 1 ? `a ${KIND_NAMES[kinds[0]]} post` : 'this'} to ${plan.posts.length} ${project.name} account${plan.posts.length === 1 ? '' : 's'}`,
       lines: [
-        `Accounts: ${accounts.map((a) => `${platforms[a.platform].name} (${a.label})`).join(', ') || 'none found'}`,
-        `${Number(call.input?.minutes) || 3} minutes of watching the feed on each${likes ? `, liking up to ${call.input?.maxLikes ?? 3} clips` : ', without liking'}`,
+        `Campaign: ${plan.name}`,
+        ...(plan.video ? [`Video: ${plan.video.title || plan.video.original_name}`] : []),
+        `Where: ${plan.posts.map((p) => `${platforms[p.account.platform].name} (${p.account.label})${kinds.length > 1 ? `, ${KIND_NAMES[p.kind]}` : ''}`).join('; ')}`,
+        `Text: ${(plan.posts[0].caption || plan.posts[0].title).replace(/\s+/g, ' ').slice(0, 160)}`,
+        plan.scheduledAt ? `Starts ${new Date(plan.scheduledAt).toLocaleString()}` : 'Starts as soon as you approve',
       ],
-      warning: null,
-      approveLabel: 'Approve',
+      warning: plan.posts.some((p) => p.account.status !== 'connected') ? 'Some of these accounts are not connected; their posts will stop at "Signed out".' : null,
+      approveLabel: 'Approve and post',
     };
   } catch (err) {
     return { title: LABELS[call.name], lines: [String(err.message)], warning: 'This cannot run as asked. Decline it and tell the assistant what to change.', approveLabel: 'Approve anyway' };
@@ -640,7 +610,7 @@ export function view(chat) {
 function toolDetail(call) {
   const i = call.input || {};
   if (call.name === 'create_video') return `${i.title || 'Untitled'} · ${Array.isArray(i.scenes) ? i.scenes.length : 0} scenes`;
-  if (call.name === 'start_upload') return `${i.videoIds?.length || 0} video${i.videoIds?.length === 1 ? '' : 's'}${i.dryRun === true ? ' · dry run' : ''}`;
+  if (call.name === 'start_campaign') return `${i.format || (i.videoId ? 'video' : 'text')}${i.dryRun === true ? ' · dry run' : ''}`;
   if (call.name === 'update_video_text') return i.title || '';
   return '';
 }

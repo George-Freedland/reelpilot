@@ -6,11 +6,11 @@ import { DIRS } from './config.js';
 import { bad } from './auth.js';
 import { platforms } from './platforms/index.js';
 import { compose } from './captions.js';
-import { probe, makeThumb } from './media.js';
+import { probe, makeThumb, makePicture, picturePath } from './media.js';
 import * as worker from './worker.js';
 
 // Things both the HTTP API and the assistant do to a project: add a video to
-// its library, queue an upload, start a warm-up, find its video folder.
+// its library, start a campaign, find its video folder.
 
 const str = (v, max = 5000) => String(v ?? '').trim().slice(0, max);
 
@@ -45,82 +45,111 @@ export async function addVideo(projectId, filePath, originalName, managed, meta 
   return get('SELECT * FROM videos WHERE id = ?', lastInsertRowid);
 }
 
-/**
- * Checks and tidies an upload request without queueing anything, so the same
- * rules describe an upload (for an approval card) and start it.
- */
-export function planBatch(project, input) {
-  const videoIds = [...new Set((input.videoIds || []).map(Number))];
-  if (!videoIds.length) throw bad('Pick at least one video.');
-  const videos = videoIds.map((id) => get('SELECT * FROM videos WHERE id = ? AND project_id = ?', id, project.id)
-    || raise(bad(`Video ${id} is not in the project "${project.name}".`)));
+export const KIND_NAMES = { video: 'video', image: 'picture', text: 'text-only' };
+const kindsOf = (platformId) => platforms[platformId]?.kinds || ['video'];
 
-  let accounts;
-  if (input.accountIds?.length) {
-    accounts = [...new Set(input.accountIds.map(Number))].map((id) => get('SELECT * FROM accounts WHERE id = ? AND project_id = ?', id, project.id)
-      || raise(bad(`Account ${id} is not in the project "${project.name}".`)));
+/** The second of a video that a picture is taken from when none is chosen: the same frame as its thumbnail. */
+export const defaultPictureAt = (video) => Math.min(1, (video.duration || 2) / 2);
+
+/**
+ * Checks and tidies a campaign request without starting anything, so the same
+ * rules describe a campaign (for an approval card) and start it.
+ *
+ * A campaign has one thing to say: a video from the library (optional) and
+ * text. Each chosen account gets it as a video, as a picture taken from the
+ * video, or as text only.
+ */
+export function planCampaign(project, input) {
+  const video = input.videoId
+    ? get('SELECT * FROM videos WHERE id = ? AND project_id = ?', Number(input.videoId), project.id)
+      || raise(bad(`Video ${input.videoId} is not in the project "${project.name}".`))
+    : null;
+
+  // Text typed for the campaign wins; a field left out comes from the video.
+  const pick = (key, max) => (input[key] === undefined || input[key] === null ? (video?.[key] || '') : str(input[key], max));
+  const text = { title: pick('title', 300), description: pick('description'), hashtags: pick('hashtags', 1000) };
+  const sameAsVideo = !!video && ['title', 'description', 'hashtags'].every((k) => text[k] === (video[k] || ''));
+
+  const fallback = ['video', 'image', 'text'].includes(input.kind) ? input.kind : video ? 'video' : 'text';
+  const accountOf = (id) => get('SELECT * FROM accounts WHERE id = ? AND project_id = ?', Number(id), project.id)
+    || raise(bad(`Account ${id} is not in the project "${project.name}".`));
+  let targets;
+  if (input.targets?.length) {
+    targets = input.targets.map((t) => ({ account: accountOf(t.accountId), kind: ['video', 'image', 'text'].includes(t.kind) ? t.kind : fallback }));
+  } else if (input.accountIds?.length) {
+    targets = [...new Set(input.accountIds.map(Number))].map((id) => ({ account: accountOf(id), kind: fallback }));
   } else if (input.allConnected) {
-    accounts = db.prepare(`SELECT * FROM accounts WHERE project_id = ? AND status = 'connected' ORDER BY platform, id`).all(project.id);
-    if (!accounts.length) throw bad(`No account in "${project.name}" is connected yet.`);
+    // "Everywhere" means every connected account that can take this kind of post.
+    targets = db.prepare(`SELECT * FROM accounts WHERE project_id = ? AND status = 'connected' ORDER BY platform, id`).all(project.id)
+      .filter((a) => kindsOf(a.platform).includes(fallback)).map((account) => ({ account, kind: fallback }));
+    if (!targets.length) throw bad(`No connected account in "${project.name}" can take a ${KIND_NAMES[fallback]} post.`);
   } else {
     throw bad('Pick at least one account.');
   }
+  const seen = new Set();
+  for (const { account, kind } of targets) {
+    if (seen.has(account.id)) throw bad(`${account.label} is listed twice.`);
+    seen.add(account.id);
+    if (!kindsOf(account.platform).includes(kind)) throw bad(`${platforms[account.platform].name} cannot take a ${KIND_NAMES[kind]} post.`);
+    if (kind !== 'text' && !video) throw bad(`Pick a video to send a ${KIND_NAMES[kind]} post.`);
+  }
+  if (!video && !text.title && !text.description) throw bad('Write the text of the post.');
+  if (targets.some((t) => t.kind === 'text') && !text.title && !text.description) throw bad('A text-only post needs some text.');
+
+  let pictureAt = null;
+  if (targets.some((t) => t.kind === 'image')) {
+    const asked = Number(input.pictureAt);
+    pictureAt = Number.isFinite(asked) && input.pictureAt !== '' && input.pictureAt !== null && input.pictureAt !== undefined
+      ? Math.max(0, Math.min(asked, Math.max(0, (video.duration || asked) - 0.05)))
+      : defaultPictureAt(video);
+  }
 
   const dryRun = input.dryRun ? 1 : 0;
-  const warmup = Math.max(0, Math.min(worker.WARMUP_LIMITS.minutes, Number(input.warmupMinutes) || 0));
   let scheduledAt = null;
   if (input.scheduledAt) {
     const when = new Date(input.scheduledAt);
     if (Number.isNaN(when.getTime())) throw bad('The scheduled time is not a valid date.');
     if (when.getTime() > Date.now()) scheduledAt = when.toISOString();
   }
-  const name = str(input.name, 100) || `${videos.length} video${videos.length > 1 ? 's' : ''} to ${accounts.length} account${accounts.length > 1 ? 's' : ''}`;
-  return { videos, accounts, dryRun, warmup, scheduledAt, name };
+  const firstWords = (text.description.split('\n')[0] || '').split(/\s+/).slice(0, 8).join(' ');
+  const name = str(input.name, 100) || text.title.slice(0, 100) || prettyName(video?.original_name || '') || firstWords.slice(0, 100) || 'Campaign';
+  // Text written for one platform on the video still applies while the campaign uses the video's own text.
+  const source = { ...text, original_name: video?.original_name, overrides: sameAsVideo ? video.overrides : '{}' };
+  const posts = targets.map(({ account, kind }) => ({ account, kind, ...compose(account.platform, source) }));
+  return { video, text, targets, posts, pictureAt, dryRun, scheduledAt, name };
 }
 
-/** Queues every chosen video for every chosen account and wakes the worker. */
-export function createBatch(project, input) {
-  const { videos, accounts, dryRun, warmup, scheduledAt, name } = planBatch(project, input);
-  const created = db.transaction(() => {
-    const { lastInsertRowid: batchId } = run(
-      'INSERT INTO batches (project_id, name, dry_run, warmup_minutes, scheduled_at) VALUES (?, ?, ?, ?, ?)',
-      project.id, name, dryRun, warmup, scheduledAt,
-    );
-    const warmed = new Set();
-    const ids = [];
-    // Video by video, so each clip lands everywhere before the next one starts.
-    for (const v of videos) {
-      for (const a of accounts) {
-        const text = compose(a.platform, v);
-        // Warm up once per account, before its first post in this batch.
-        const doWarmup = warmup > 0 && !dryRun && platforms[a.platform].feed && !warmed.has(a.id);
-        warmed.add(a.id);
-        const { lastInsertRowid } = run(
-          `INSERT INTO posts (batch_id, project_id, video_id, account_id, platform, title, caption, dry_run, warmup_minutes, scheduled_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          batchId, project.id, v.id, a.id, a.platform, text.title, text.caption, dryRun, doWarmup ? warmup : 0, scheduledAt,
-        );
-        ids.push(Number(lastInsertRowid));
-      }
+/** Starts a campaign: one post per chosen account, then wakes the worker. */
+export async function createCampaign(project, input) {
+  const plan = planCampaign(project, input);
+  const { video, text, posts, pictureAt, dryRun, scheduledAt, name } = plan;
+  if (video && posts.some((p) => p.kind !== 'text') && !fs.existsSync(video.file_path)) throw bad(`The video file is missing: ${video.file_path}`);
+
+  // The picture is made first, so a campaign never starts with a post it cannot send.
+  let draft = null;
+  if (pictureAt !== null) {
+    draft = path.join(DIRS.pictures, `draft-${process.pid}-${Date.now()}.jpg`);
+    if (!(await makePicture(video.file_path, pictureAt, draft))) {
+      throw bad('Could not take a picture from the video. Check that ffmpeg is installed and the video plays.');
     }
-    return { batchId: Number(batchId), postIds: ids };
-  })();
-  worker.kick();
-  return { ...created, videos, accounts, dryRun: !!dryRun, scheduledAt };
-}
+  }
 
-/** Starts one feed warm-up session on an account. */
-export function createWarmup(account, input) {
-  if (!platforms[account.platform].feed) throw bad(`${platforms[account.platform].name} has no short-video feed to warm up on.`);
-  const L = worker.WARMUP_LIMITS;
-  const minutes = Math.max(0.1, Math.min(L.minutes, Number(input.minutes) || 3));
-  const likeChance = Math.max(0, Math.min(L.likeChance, Number(input.likeChance) || 0));
-  const maxLikes = Math.max(0, Math.min(L.maxLikes, Math.round(Number(input.maxLikes) || 0)));
-  const { lastInsertRowid } = run(
-    'INSERT INTO warmups (account_id, minutes, like_chance, max_likes) VALUES (?, ?, ?, ?)', account.id, minutes, likeChance, maxLikes,
-  );
-  worker.startWarmup(Number(lastInsertRowid));
-  return { id: Number(lastInsertRowid), minutes, likeChance, maxLikes };
+  const created = db.transaction(() => {
+    const { lastInsertRowid: campaignId } = run(
+      `INSERT INTO campaigns (project_id, name, video_id, title, description, hashtags, picture_at, has_picture, dry_run, scheduled_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      project.id, name, video?.id ?? null, text.title, text.description, text.hashtags, pictureAt, draft ? 1 : 0, dryRun, scheduledAt,
+    );
+    const ids = posts.map((p) => Number(run(
+      `INSERT INTO posts (campaign_id, project_id, video_id, account_id, platform, kind, title, caption, dry_run, scheduled_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      campaignId, project.id, p.kind === 'text' ? null : video.id, p.account.id, p.account.platform, p.kind, p.title, p.caption, dryRun, scheduledAt,
+    ).lastInsertRowid));
+    return { campaignId: Number(campaignId), postIds: ids };
+  })();
+  if (draft) fs.renameSync(draft, picturePath(created.campaignId));
+  worker.kick();
+  return { ...created, ...plan, dryRun: !!dryRun };
 }
 
 function raise(err) {

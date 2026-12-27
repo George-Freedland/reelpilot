@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, parseCount, clickInViewport, profileLinks, newPostLink } from './util.js';
+import { countsFromText, parseCount, profileLinks, newPostLink } from './util.js';
 
 export default {
   id: 'instagram',
@@ -10,7 +10,8 @@ export default {
   sessionCookies: ['sessionid'],
   limits: { caption: 2200 },
   usesTitle: false,
-  notes: 'Videos are shared as Reels.',
+  kinds: ['video', 'image'],
+  notes: 'Videos are shared as Reels. Pictures taller than 4:5 are cropped to 4:5 by Instagram.',
 
   async detectHandle(page) {
     await page.goto('https://www.instagram.com/accounts/edit/', { waitUntil: 'domcontentloaded' }).catch(() => {});
@@ -23,10 +24,15 @@ export default {
     return name ? `@${name}` : null;
   },
 
-  async upload(flow, { video, text, account }) {
+  async upload(flow, { kind, video, image, text, account }) {
     const { page } = flow;
-    // What is already on the profile, so the new reel can be told apart afterwards.
-    const before = !flow.dryRun && account.handle ? await profileLinks(page, reelsPage(account.handle), REEL_LINK) : [];
+    const picture = kind === 'image';
+    const media = picture ? image : video;
+    // Reels are listed on the Reels tab; picture posts on the profile itself.
+    const listPage = account.handle ? (picture ? profileOf(account.handle) : reelsPage(account.handle)) : null;
+    const listLink = picture ? POST_LINK : REEL_LINK;
+    // What is already on the profile, so the new post can be told apart afterwards.
+    const before = !flow.dryRun && listPage ? await profileLinks(page, listPage, listLink) : [];
     await flow.goto('https://www.instagram.com/');
     await flow.click('dismiss-notifications', 'the "Not Now" notifications prompt', [
       'div[role="dialog"] button:text-is("Not Now")', 'button:text-is("Not now")',
@@ -47,22 +53,24 @@ export default {
       ], { optional: true, timeout: 4000 });
     }
 
-    await flow.attach('file', 'the file chooser in the "Create new post" dialog', chooser, video.file_path);
+    await flow.attach('file', 'the file chooser in the "Create new post" dialog', chooser, media.file_path);
     flow.progress('Uploading the file');
 
-    await flow.click('reels-notice', 'the OK button on the "shared as reels" notice', [
-      'div[role="dialog"] button:text-is("OK")',
-    ], { optional: true, timeout: 5000 });
+    if (!picture) {
+      await flow.click('reels-notice', 'the OK button on the "shared as reels" notice', [
+        'div[role="dialog"] button:text-is("OK")',
+      ], { optional: true, timeout: 5000 });
+    }
 
     // Keep the full vertical frame instead of the default square crop.
     if (await flow.click('crop', 'the crop size button', [
       'div[role="dialog"] button:has(svg[aria-label="Select crop"])', 'svg[aria-label="Select crop"]',
     ], { optional: true, timeout: 15000 })) {
-      const tall = (video.height || 0) > (video.width || 0);
-      await flow.click('crop-size', 'the crop size option', tall
-        ? ['div[role="dialog"] span:text-is("9:16")', 'div[role="dialog"] span:text-is("Original")']
-        : ['div[role="dialog"] span:text-is("Original")', 'div[role="dialog"] span:text-is("16:9")'],
-      { optional: true, timeout: 4000 });
+      const tall = (video?.height || 0) > (video?.width || 0);
+      const option = (label) => `div[role="dialog"] span:text-is("${label}")`;
+      // A picture can be at most 4:5 tall; "Original" keeps as much of it as Instagram allows.
+      const wanted = picture ? ['Original', tall ? '4:5' : '16:9'] : tall ? ['9:16', 'Original'] : ['Original', '16:9'];
+      await flow.click(picture ? 'crop-size-picture' : 'crop-size', 'the crop size option', wanted.map(option), { optional: true, timeout: 4000 });
     }
 
     const next = ['div[role="dialog"] div[role="button"]:text-is("Next")', 'div[role="dialog"] button:text-is("Next")'];
@@ -80,13 +88,14 @@ export default {
     if (!clicked) return { url: null };
 
     flow.progress('Waiting for Instagram to finish sharing');
-    await flow.waitFor('published', 'the "Your reel has been shared" confirmation', [
+    await flow.waitFor('published', 'the "has been shared" confirmation', [
       'text=/Your reel has been shared|Reel shared|Your post has been shared|Post shared/i', 'img[alt="Animated checkmark"]',
-    ], { timeout: uploadTimeout(video.size) + 120000 });
+    ], { timeout: uploadTimeout(media.size) + 120000 });
 
-    if (!account.handle) return { url: null };
-    const href = await newPostLink(page, reelsPage(account.handle), REEL_LINK, before, reelId);
-    return { url: href ? `https://www.instagram.com/reel/${reelId(href)}/` : null };
+    if (!listPage) return { url: null };
+    const href = await newPostLink(page, listPage, listLink, before, postId);
+    if (!href) return { url: null };
+    return { url: `https://www.instagram.com/${/\/reel\//.test(href) ? 'reel' : 'p'}/${postId(href)}/` };
   },
 
   async metrics(page, post, account) {
@@ -100,7 +109,7 @@ export default {
     // The description reads "1,234 likes, 56 comments - name on ...".
     const out = { ...countsFromText(body, words), ...countsFromText(meta, words) };
     // A reel's own page has no view count; its tile on the profile's Reels tab does.
-    if (out.views === undefined && account?.handle) {
+    if (out.views === undefined && account?.handle && /\/reel\//.test(post.post_url)) {
       const tile = `a[href*="/reel/${reelId(post.post_url)}"]`;
       await page.goto(reelsPage(account.handle), { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
       const text = await page.locator(tile).first().innerText({ timeout: 12000 }).catch(() => '');
@@ -110,14 +119,11 @@ export default {
     return out;
   },
 
-  feed: {
-    name: 'Reels feed',
-    url: 'https://www.instagram.com/reels/',
-    next: (page) => page.keyboard.press('ArrowDown'),
-    like: (page) => clickInViewport(page, 'svg[aria-label="Like"]'),
-  },
 };
 
 const REEL_LINK = 'a[href*="/reel/"]';
 const reelsPage = (handle) => `https://www.instagram.com/${handle.replace(/^@/, '')}/reels/`;
-const reelId = (href) => /\/reel\/([\w-]+)/.exec(href)?.[1] || href;
+const POST_LINK = 'a[href*="/p/"], a[href*="/reel/"]';
+const profileOf = (handle) => `https://www.instagram.com/${handle.replace(/^@/, '')}/`;
+const postId = (href) => /\/(?:reel|p)\/([\w-]+)/.exec(href)?.[1] || href;
+const reelId = postId;

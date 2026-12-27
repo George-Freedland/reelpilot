@@ -169,3 +169,33 @@ test('the new post link is the one that was not on the profile before', async ()
   // The first look failed, so there is no telling which post is new.
   assert.equal(await newPostLink(fakePage([pinned]), 'u', 's', [], id, { tries: 2, pause: 0 }), null);
 });
+
+test('a campaign plan checks what each platform can take', async () => {
+  const { db } = await import('../server/db.js');
+  const { planCampaign } = await import('../server/library.js');
+  const user = db.prepare("INSERT INTO users (email, name, password_hash) VALUES ('plan@example.test', 'Plan', 'x')").run().lastInsertRowid;
+  const project = { id: Number(db.prepare("INSERT INTO projects (user_id, name) VALUES (?, 'Plan')").run(user).lastInsertRowid), name: 'Plan' };
+  const account = (platform) => Number(db.prepare("INSERT INTO accounts (project_id, platform, label, status) VALUES (?, ?, ?, 'connected')").run(project.id, platform, platform).lastInsertRowid);
+  const [x, tiktok, instagram] = ['x', 'tiktok', 'instagram'].map(account);
+  const clip = Number(db.prepare("INSERT INTO videos (project_id, original_name, file_path, title, description, hashtags, duration) VALUES (?, 'a.mp4', '/tmp/a.mp4', 'Saved title', 'Saved text', '#saved', 8)").run(project.id).lastInsertRowid);
+
+  // Text only: no video needed, and only platforms that take text.
+  const words = planCampaign(project, { title: 'Hello', description: 'Just words', targets: [{ accountId: x, kind: 'text' }] });
+  assert.equal(words.video, null);
+  assert.deepEqual(words.posts.map((p) => p.kind), ['text']);
+  assert.throws(() => planCampaign(project, { description: 'Just words', targets: [{ accountId: tiktok, kind: 'text' }] }), /TikTok cannot take a text-only post/);
+  assert.throws(() => planCampaign(project, { targets: [{ accountId: x, kind: 'text' }] }), /Write the text/);
+  assert.throws(() => planCampaign(project, { description: 'x', targets: [{ accountId: instagram, kind: 'image' }] }), /Pick a video/);
+
+  // One campaign can mix formats; text left out comes from the video.
+  const mixed = planCampaign(project, { videoId: clip, pictureAt: 99, targets: [{ accountId: instagram, kind: 'image' }, { accountId: tiktok, kind: 'video' }, { accountId: x, kind: 'text' }] });
+  assert.deepEqual(mixed.posts.map((p) => p.kind), ['image', 'video', 'text']);
+  assert.equal(mixed.text.title, 'Saved title');
+  assert.ok(mixed.pictureAt < 8, 'the picture is taken inside the video');
+  assert.equal(mixed.name, 'Saved title');
+
+  // "Everywhere" picks the connected accounts that can take the format.
+  assert.deepEqual(planCampaign(project, { description: 'To all', kind: 'text', allConnected: true }).targets.map((t) => t.account.id), [x]);
+  assert.equal(planCampaign(project, { videoId: clip, allConnected: true }).targets.length, 3);
+  assert.throws(() => planCampaign(project, { videoId: clip, accountIds: [] }), /Pick at least one account/);
+});

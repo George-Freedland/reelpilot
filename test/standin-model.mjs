@@ -1,6 +1,6 @@
 // A scripted stand-in for the model, used by the end-to-end test through
 // REELPILOT_AI_STANDIN. It answers the way a model would for three requests:
-// "make ...", "post ..." (add "dry" for a dry run) and "warm ...".
+// "make ...", and "post ..." (add "dry" for a dry run).
 let n = 0;
 const reply = (content, stop = 'end_turn') => ({ content, stop_reason: stop, usage: { input_tokens: 0, output_tokens: 0 } });
 const say = (text) => reply([{ type: 'text', text }]);
@@ -33,13 +33,8 @@ export default async function standIn({ messages }) {
   }
   if (/post/.test(text)) {
     if (results.length === 0) return call('list_videos', { limit: 5 });
-    if (results.length === 1) return call('start_upload', { videoIds: [data.videos[0].id], dryRun: /dry/.test(text) });
+    if (results.length === 1) return call('start_campaign', { videoId: data.videos[0].id, dryRun: /dry/.test(text) });
     return say(last.is_error ? 'Okay, I have not posted anything.' : `Queued ${data.queuedPosts} post(s).`);
-  }
-  if (/warm/.test(text)) {
-    if (results.length === 0) return call('get_project', {});
-    if (results.length === 1) return call('start_warmup', { accountIds: data.accounts.filter((a) => a.canWarmUp).map((a) => a.id), minutes: 0.1 });
-    return say(last.is_error ? 'No warm-up was started.' : 'Warm-up started.');
   }
   return say('Tell me what to make or post.');
 }

@@ -9,6 +9,7 @@ export default {
   cookieUrl: 'https://www.tiktok.com',
   sessionCookies: ['sessionid'],
   limits: { caption: 2200 },
+  kinds: ['video'],
   usesTitle: false,
 
   async detectHandle(page) {
@@ -141,15 +142,6 @@ export default {
     return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, parseCount(v)]));
   },
 
-  feed: {
-    name: 'For You feed',
-    url: 'https://www.tiktok.com/foryou',
-    next: (page) => page.keyboard.press('ArrowDown'),
-    like: async (page) => {
-      await page.keyboard.press('l');
-      return true;
-    },
-  },
 };
 
 /**

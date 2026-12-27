@@ -1,6 +1,6 @@
 // End-to-end check of the whole pipeline against the built-in Sandbox platform:
 // sign up, add an account, sign it in, import videos with a caption sheet,
-// upload (with a feed warm-up), read analytics, run a dry run, sign out.
+// start campaigns (video, picture and text), read analytics, run a dry run, sign out.
 // Needs Google Chrome and ffmpeg. Nothing leaves this machine.
 //
 //   npm run test:e2e
@@ -104,11 +104,13 @@ try {
   assert.equal((await call('POST', `/api/projects/${project.id}/videos/import`, { dir: clipsDir })).skipped, 2);
   step('imported a folder with its caption sheet (and skipped duplicates)');
 
-  // --- upload with warm-up -------------------------------------------------------
-  const batch = await call('POST', `/api/projects/${project.id}/batches`, {
-    videoIds: imported.videos.map((v) => v.id), accountIds: [account.id], warmupMinutes: 0.05,
-  });
-  assert.equal(batch.postIds.length, 2);
+  // --- campaigns: one per video, each with its posts ---------------------------------
+  const campaignIds = [];
+  for (const v of imported.videos) {
+    const started = await call('POST', `/api/projects/${project.id}/campaigns`, { videoId: v.id, accountIds: [account.id] });
+    assert.equal(started.postIds.length, 1);
+    campaignIds.push(started.campaignId);
+  }
   const posts = await waitFor('both posts to publish', async () => {
     const { posts: list } = await call('GET', `/api/projects/${project.id}/posts`);
     const bad = list.find((p) => ['failed', 'unconfirmed', 'needs_login'].includes(p.status));
@@ -122,12 +124,40 @@ try {
   assert.match(html, /Line one of the description\.\s+Try it: https:\/\/example\.com\s+#alpha #beta/, 'caption with line breaks and hashtags');
   assert.match(html, /01-first-clip\.mp4/, 'the real file was attached');
   const detail = await call('GET', `/api/posts/${published.id}`);
-  assert.ok(detail.logs.some((l) => /Warm-up done/.test(l.message)), 'warm-up ran before the first post');
   assert.ok(detail.logs.some((l) => /Published/.test(l.message)));
-  const { warmups } = await call('GET', `/api/projects/${project.id}/warmups`);
-  assert.equal(warmups.length, 1, 'one warm-up per account per batch');
-  assert.ok(warmups[0].watched > 0);
-  step(`uploaded 2 videos after a feed warm-up (${warmups[0].watched} clips watched)`);
+  const tree = (await call('GET', `/api/projects/${project.id}/campaigns`)).campaigns;
+  assert.deepEqual(tree.map((c) => c.id).sort(), [...campaignIds].sort());
+  assert.ok(tree.every((c) => c.posts.length === 1 && c.posts[0].kind === 'video'), 'each campaign lists its own post');
+  assert.match(tree.find((c) => c.video_id === first.id).name, /The first clip/, 'a campaign is named after its title');
+  step('started 2 video campaigns; each one lists its post');
+
+  // --- a text-only campaign and a picture taken from the video -----------------------
+  await assert.rejects(call('POST', `/api/projects/${project.id}/campaigns`, { accountIds: [account.id], kind: 'video', description: 'x' }), /Pick a video/);
+  await assert.rejects(call('POST', `/api/projects/${project.id}/campaigns`, { accountIds: [account.id], kind: 'text' }), /Write the text/);
+  const words = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    name: 'Launch note', title: 'We are live', description: 'Text only, no video.', hashtags: 'launch', targets: [{ accountId: account.id, kind: 'text' }],
+  });
+  const picture = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    videoId: first.id, pictureAt: 0.5, description: 'A still from the clip.', targets: [{ accountId: account.id, kind: 'image' }],
+  });
+  const finished = async (id) => waitFor(`post ${id} to finish`, async () => {
+    const { post } = await call('GET', `/api/posts/${id}`);
+    return !['queued', 'uploading'].includes(post.status) && post;
+  });
+  const textPost = await finished(words.postIds[0]);
+  assert.equal(textPost.status, 'published', textPost.error);
+  assert.equal(textPost.video_id, null);
+  const textHtml = await (await fetch(textPost.post_url, { headers: { Cookie: 'sandbox_session=e2e_tester' } })).text();
+  assert.match(textHtml, /We are live</);
+  assert.match(textHtml, /Text only, no video\.\s+#launch/);
+  const picturePost = await finished(picture.postIds[0]);
+  assert.equal(picturePost.status, 'published', picturePost.error);
+  const pictureHtml = await (await fetch(picturePost.post_url, { headers: { Cookie: 'sandbox_session=e2e_tester' } })).text();
+  assert.match(pictureHtml, new RegExp(`campaign-${picture.campaignId}\\.jpg`), 'the picture file was attached');
+  const jpeg = await fetch(`${BASE}/api/campaigns/${picture.campaignId}/picture`, { headers: { Cookie: cookie } });
+  assert.equal(jpeg.status, 200);
+  assert.ok((await jpeg.arrayBuffer()).byteLength > 1000, 'a real picture was taken from the video');
+  step('sent a text-only campaign and a picture taken from a video');
 
   // --- analytics -----------------------------------------------------------------
   await call('POST', `/api/posts/${published.id}/metrics`);
@@ -137,18 +167,23 @@ try {
   assert.ok(analytics.timeline.length >= 1);
   step(`read analytics from the post page (${analytics.totals.views} views)`);
 
-  // --- standalone warm-up ----------------------------------------------------------
-  const { id: warmupId } = await call('POST', `/api/accounts/${account.id}/warmups`, { minutes: 0.1, likeChance: 0.5, maxLikes: 2 });
-  const warm = await waitFor('the warm-up to finish', async () => {
-    const w = (await call('GET', `/api/projects/${project.id}/warmups`)).warmups.find((x) => x.id === warmupId);
-    return ['done', 'failed'].includes(w.status) && w;
+  // --- the tree in analytics, and the schedule -------------------------------------------
+  assert.ok(analytics.campaigns.length >= 4, 'analytics lists campaigns');
+  assert.ok(analytics.campaigns.every((c) => c.posts.length >= 1 && c.posts.every((p) => p.campaign_id === c.id)));
+  assert.equal(analytics.schedule.everyHours, 12, 'collected every 12 hours unless changed');
+  await assert.rejects(call('PUT', '/api/settings/analytics', { everyHours: 5 }), /Choose/);
+  assert.equal((await call('PUT', '/api/settings/analytics', { everyHours: 0 })).schedule.nextAt, null, 'off means no next run');
+  assert.equal((await call('PUT', '/api/settings/analytics', { everyHours: 1 })).schedule.everyHours, 1);
+  const collecting = await call('POST', `/api/projects/${project.id}/metrics`);
+  assert.equal(collecting.started, 4, 'a manual run covers every published post');
+  await waitFor('every post to have numbers', async () => {
+    const { campaigns: list } = await call('GET', `/api/projects/${project.id}/analytics`);
+    return list.every((c) => c.posts.every((p) => p.metrics_at));
   });
-  assert.equal(warm.status, 'done');
-  assert.ok(warm.liked >= 1 && warm.liked <= 2, `liked ${warm.liked}`);
-  step(`ran a standalone warm-up (${warm.watched} watched, ${warm.liked} liked)`);
+  step('analytics list campaigns with their posts; the schedule can be changed, turned off or run by hand');
 
   // --- dry run -----------------------------------------------------------------------
-  const dry = await call('POST', `/api/projects/${project.id}/batches`, { videoIds: [first.id], accountIds: [account.id], dryRun: true });
+  const dry = await call('POST', `/api/projects/${project.id}/campaigns`, { videoId: first.id, accountIds: [account.id], dryRun: true });
   const dryPost = await waitFor('the dry run', async () => {
     const { post } = await call('GET', `/api/posts/${dry.postIds[0]}`);
     return !['queued', 'uploading'].includes(post.status) && post;
@@ -209,18 +244,18 @@ try {
   const before = await postCount();
   await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it' });
   talk = await chatIs('awaiting_approval');
-  assert.match(lastTool(talk, 'start_upload').approval.title, new RegExp(`Post 1 video to 1 ${project.name} account`));
+  assert.match(lastTool(talk, 'start_campaign').approval.title, new RegExp(`Post a video post to 1 ${project.name} account`));
   await assert.rejects(call('POST', `/api/chats/${chat.id}/messages`, { text: 'hello?' }), /409|400/);
   await call('POST', `/api/chats/${chat.id}/approval`, { approve: false });
   talk = await chatIs('idle');
-  assert.equal(lastTool(talk, 'start_upload').state, 'error');
+  assert.equal(lastTool(talk, 'start_campaign').state, 'error');
   assert.equal(await postCount(), before);
 
   await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it' });
   await chatIs('awaiting_approval');
   await call('POST', `/api/chats/${chat.id}/approval`, { approve: true });
   talk = await chatIs('idle');
-  const started = lastTool(talk, 'start_upload');
+  const started = lastTool(talk, 'start_campaign');
   assert.equal(started.state, 'done');
   assert.equal(started.result.queuedPosts, 1);
   const chatPost = await waitFor('the assistant\'s post to finish', async () => {
@@ -233,9 +268,9 @@ try {
   // A dry run needs no approval.
   await call('POST', `/api/chats/${chat.id}/messages`, { text: 'Post it as a dry run' });
   talk = await chatIs('idle');
-  assert.equal(lastTool(talk, 'start_upload').result.dryRun, true);
+  assert.equal(lastTool(talk, 'start_campaign').result.dryRun, true);
   await waitFor('the dry run to finish', async () => {
-    const { post } = await call('GET', `/api/posts/${lastTool(talk, 'start_upload').result.postIds[0]}`);
+    const { post } = await call('GET', `/api/posts/${lastTool(talk, 'start_campaign').result.postIds[0]}`);
     return !['queued', 'uploading'].includes(post.status) && post;
   });
   step('the assistant posts only after approval; declining posts nothing; a dry run needs none');

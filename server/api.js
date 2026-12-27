@@ -9,12 +9,13 @@ import { encrypt, hashPassword, verifyPassword, randomToken, sha256 } from './cr
 import { subscribe, emit } from './events.js';
 import { platforms, platformList } from './platforms/index.js';
 import { compose } from './captions.js';
-import { thumbPath, isVideoFile, readSidecars } from './media.js';
+import os from 'node:os';
+import { thumbPath, isVideoFile, readSidecars, picturePath, makePicture } from './media.js';
 import { removeProfile } from './browser/manager.js';
 import * as worker from './worker.js';
 import * as llm from './llm.js';
 import * as assistant from './assistant.js';
-import { addVideo, createBatch, createWarmup, expandHome, videoFolderPath } from './library.js';
+import { addVideo, createCampaign, defaultPictureAt, expandHome, videoFolderPath } from './library.js';
 
 export const api = express.Router();
 api.use(requireUser);
@@ -29,6 +30,7 @@ const owned = (table) => (req, id = req.params.id) =>
 const account = owned('accounts');
 const video = owned('videos');
 const post = owned('posts');
+const campaign = owned('campaigns');
 
 function raise(err) {
   throw err;
@@ -93,7 +95,7 @@ api.patch('/projects/:projectId', (req, res) => {
 
 api.delete('/projects/:projectId', (req, res) => {
   const p = project(req);
-  if (get(`SELECT 1 FROM posts WHERE project_id = ? AND status IN ('uploading', 'warming_up')`, p.id)) {
+  if (get(`SELECT 1 FROM posts WHERE project_id = ? AND status = 'uploading'`, p.id)) {
     throw bad('An upload is running in this project. Cancel it first.');
   }
   for (const a of all('SELECT id FROM accounts WHERE project_id = ?', p.id)) removeProfile(a.id);
@@ -138,7 +140,7 @@ api.patch('/accounts/:id', (req, res) => {
 
 api.delete('/accounts/:id', async (req, res) => {
   const a = account(req);
-  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status IN ('uploading', 'warming_up')`, a.id)) {
+  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status = 'uploading'`, a.id)) {
     throw bad('An upload is running on this account. Cancel it first.');
   }
   await worker.cancelConnect(a.id);
@@ -155,7 +157,7 @@ api.post('/accounts/:id/connect', (req, res) => {
 
 api.post('/accounts/:id/reconnect', async (req, res) => {
   const a = account(req);
-  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status IN ('uploading', 'warming_up')`, a.id)) {
+  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status = 'uploading'`, a.id)) {
     throw bad('An upload is running on this account. Cancel it first.');
   }
   await worker.reconnectAccount(a);
@@ -282,8 +284,8 @@ function cleanOverrides(input) {
 
 api.delete('/videos/:id', (req, res) => {
   const v = video(req);
-  if (get(`SELECT 1 FROM posts WHERE video_id = ? AND status IN ('queued', 'uploading', 'warming_up')`, v.id)) {
-    throw bad('This video is in the upload queue. Cancel those posts first.');
+  if (get(`SELECT 1 FROM posts WHERE video_id = ? AND status IN ('queued', 'uploading')`, v.id)) {
+    throw bad('A campaign is still posting this video. Cancel those posts first.');
   }
   run('DELETE FROM videos WHERE id = ?', v.id);
   removeVideoFiles(v);
@@ -294,6 +296,15 @@ api.get('/videos/:id/thumb', (req, res) => {
   const v = video(req);
   if (!v.has_thumb) throw notFound();
   res.sendFile(thumbPath(v.id));
+});
+
+// One frame of the video, for choosing the picture of a picture post.
+api.get('/videos/:id/frame', async (req, res) => {
+  const v = video(req);
+  const at = Math.max(0, Math.min(Number(req.query.t) || 0, Math.max(0, (v.duration || 0) - 0.05)));
+  const file = path.join(os.tmpdir(), `reelpilot-frame-${process.pid}-${v.id}-${Math.round(at * 10)}.jpg`);
+  if (!fs.existsSync(file) && !(await makePicture(v.file_path, at, file, 540))) throw notFound('Could not read a frame from this video.');
+  res.set('Cache-Control', 'private, max-age=600').sendFile(file);
 });
 
 api.get('/videos/:id/file', (req, res) => {
@@ -323,25 +334,94 @@ api.post('/videos/:id/ai-captions', async (req, res) => {
   res.json({ video: publicVideo(get('SELECT * FROM videos WHERE id = ?', v.id)) });
 });
 
-// --- batches and posts ----------------------------------------------------------
+// --- campaigns and posts ---------------------------------------------------------
 
 const POST_SELECT = `
-  SELECT x.*, v.title AS video_title, v.original_name, v.has_thumb, v.duration,
-    a.label AS account_label, a.handle AS account_handle, b.name AS batch_name,
+  SELECT x.*, COALESCE(v.title, c.title, c.name) AS video_title, v.original_name, COALESCE(v.has_thumb, 0) AS has_thumb, v.duration,
+    a.label AS account_label, a.handle AS account_handle, c.name AS campaign_name, c.has_picture,
     m.views, m.likes, m.comments, m.shares, m.saves, m.captured_at AS metrics_at
   FROM posts x
-  JOIN videos v ON v.id = x.video_id
+  JOIN campaigns c ON c.id = x.campaign_id
   JOIN accounts a ON a.id = x.account_id
-  JOIN batches b ON b.id = x.batch_id
+  LEFT JOIN videos v ON v.id = x.video_id
   LEFT JOIN metrics m ON m.id = (SELECT MAX(id) FROM metrics WHERE post_id = x.id)`;
 
-api.post('/projects/:projectId/batches', (req, res) => {
-  const p = project(req);
-  const { batchId, postIds } = createBatch(p, {
-    videoIds: req.body.videoIds, accountIds: req.body.accountIds, dryRun: req.body.dryRun,
-    warmupMinutes: req.body.warmupMinutes, scheduledAt: req.body.scheduledAt, name: req.body.name,
+const sum = (rows, key) => rows.reduce((n, r) => n + (r[key] || 0), 0);
+const totals = (rows) => ({
+  posts: rows.length, views: sum(rows, 'views'), likes: sum(rows, 'likes'), comments: sum(rows, 'comments'), shares: sum(rows, 'shares'), saves: sum(rows, 'saves'),
+});
+
+/** A project's campaigns, newest first, each with its posts and the latest numbers. */
+function campaignTree(projectId, where = '') {
+  const posts = all(`${POST_SELECT} WHERE x.project_id = ? ${where} ORDER BY x.id`, projectId);
+  return all(
+    `SELECT c.*, v.has_thumb, v.original_name, v.duration FROM campaigns c LEFT JOIN videos v ON v.id = c.video_id
+     WHERE c.project_id = ? ORDER BY c.id DESC LIMIT 300`, projectId,
+  ).map((c) => {
+    const mine = posts.filter((x) => x.campaign_id === c.id);
+    return { ...c, has_thumb: c.has_thumb || 0, posts: mine, totals: totals(mine.filter((x) => x.status === 'published')) };
   });
-  res.json({ batchId, postIds });
+}
+
+api.get('/projects/:projectId/campaigns', (req, res) => {
+  const p = project(req);
+  res.json({ campaigns: campaignTree(p.id) });
+});
+
+api.post('/projects/:projectId/campaigns', async (req, res) => {
+  const p = project(req);
+  const b = req.body || {};
+  const out = await createCampaign(p, {
+    name: b.name, videoId: b.videoId, title: b.title, description: b.description, hashtags: b.hashtags, pictureAt: b.pictureAt,
+    targets: b.targets, accountIds: b.accountIds, kind: b.kind, dryRun: b.dryRun, scheduledAt: b.scheduledAt,
+  });
+  res.json({ campaignId: out.campaignId, postIds: out.postIds });
+});
+
+api.get('/campaigns/:id/picture', (req, res) => {
+  const c = campaign(req);
+  if (!c.has_picture || !fs.existsSync(picturePath(c.id))) throw notFound();
+  res.sendFile(picturePath(c.id));
+});
+
+// Sends a campaign's posts again: the dry runs for real, or the ones that failed.
+api.post('/campaigns/:id/retry', (req, res) => {
+  const c = campaign(req);
+  const failed = req.body.only === 'failed';
+  const statuses = failed ? ['failed', 'canceled', 'needs_login'] : ['dry_run_ok'];
+  const ids = all(`SELECT id FROM posts WHERE campaign_id = ? AND status IN (${statuses.map(() => '?').join(',')})`, c.id, ...statuses).map((r) => r.id);
+  for (const id of ids) {
+    // A failed post is sent again as it was; a passed dry run is sent for real.
+    run(`UPDATE posts SET status = 'queued', dry_run = CASE WHEN ? THEN dry_run ELSE 0 END, error = NULL, progress = '', scheduled_at = NULL WHERE id = ?`, failed ? 1 : 0, id);
+  }
+  emit(req.user.id, 'changed', { kind: 'post', id: 0 });
+  worker.kick();
+  res.json({ started: ids.length });
+});
+
+api.post('/campaigns/:id/cancel', async (req, res) => {
+  const c = campaign(req);
+  const ids = all(`SELECT id FROM posts WHERE campaign_id = ? AND status IN ('queued', 'uploading')`, c.id).map((r) => r.id);
+  for (const id of ids) await worker.cancelPost(id);
+  res.json({ canceled: ids.length });
+});
+
+api.post('/campaigns/:id/metrics', (req, res) => {
+  const c = campaign(req);
+  const ids = all(`SELECT id FROM posts WHERE campaign_id = ? AND status = 'published' AND post_url IS NOT NULL`, c.id).map((r) => r.id);
+  worker.refreshMetrics(ids).catch((err) => console.error('[metrics]', err.message));
+  res.json({ started: ids.length });
+});
+
+// Removes the campaign and its records here. Nothing is deleted on the platforms.
+api.delete('/campaigns/:id', (req, res) => {
+  const c = campaign(req);
+  if (get(`SELECT 1 FROM posts WHERE campaign_id = ? AND status IN ('queued', 'uploading')`, c.id)) throw bad('This campaign is still posting. Cancel its posts first.');
+  for (const { id } of all('SELECT id FROM posts WHERE campaign_id = ?', c.id)) fs.rmSync(worker.shotPath(id), { force: true });
+  run('DELETE FROM campaigns WHERE id = ?', c.id);
+  fs.rmSync(picturePath(c.id), { force: true });
+  emit(req.user.id, 'changed', { kind: 'post', id: 0 });
+  res.json({ ok: true });
 });
 
 api.get('/projects/:projectId/posts', (req, res) => {
@@ -360,7 +440,7 @@ api.get('/posts/:id', (req, res) => {
 
 api.post('/posts/:id/retry', (req, res) => {
   const x = post(req);
-  if (['queued', 'uploading', 'warming_up'].includes(x.status)) throw bad('This post is already in the queue.');
+  if (['queued', 'uploading'].includes(x.status)) throw bad('This post is already in the queue.');
   if (x.status === 'published') throw bad('This post is already published.');
   const dryRun = req.body.dryRun === undefined ? x.dry_run : req.body.dryRun ? 1 : 0;
   run(`UPDATE posts SET status = 'queued', dry_run = ?, error = NULL, progress = '', scheduled_at = NULL WHERE id = ?`, dryRun, x.id);
@@ -377,7 +457,7 @@ api.post('/posts/:id/cancel', async (req, res) => {
 // Lets a person settle an "unconfirmed" post, or paste a link that could not be read back.
 api.patch('/posts/:id', (req, res) => {
   const x = post(req);
-  if (['queued', 'uploading', 'warming_up'].includes(x.status)) throw bad('Wait for this post to finish first.');
+  if (['queued', 'uploading'].includes(x.status)) throw bad('Wait for this post to finish first.');
   const url = req.body.postUrl === undefined ? x.post_url : str(req.body.postUrl, 600) || null;
   if (url && !/^https?:\/\//i.test(url)) throw bad('Enter the full link, starting with https://');
   let status = x.status;
@@ -391,7 +471,7 @@ api.patch('/posts/:id', (req, res) => {
 
 api.delete('/posts/:id', (req, res) => {
   const x = post(req);
-  if (['uploading', 'warming_up'].includes(x.status)) throw bad('Cancel this post before removing it.');
+  if (x.status === 'uploading') throw bad('Cancel this post before removing it.');
   run('DELETE FROM posts WHERE id = ?', x.id);
   fs.rmSync(worker.shotPath(x.id), { force: true });
   res.json({ ok: true });
@@ -412,9 +492,7 @@ api.post('/posts/:id/metrics', async (req, res) => {
 
 api.post('/projects/:projectId/metrics', (req, res) => {
   const p = project(req);
-  const ids = all(`SELECT id FROM posts WHERE project_id = ? AND status = 'published' AND post_url IS NOT NULL`, p.id).map((r) => r.id);
-  worker.refreshMetrics(ids).catch((err) => console.error('[metrics]', err.message));
-  res.json({ started: ids.length });
+  res.json({ started: worker.collectMetrics(req.user.id, p.id) });
 });
 
 // --- analytics ------------------------------------------------------------------
@@ -422,20 +500,13 @@ api.post('/projects/:projectId/metrics', (req, res) => {
 api.get('/projects/:projectId/analytics', (req, res) => {
   const p = project(req);
   const posts = all(`${POST_SELECT} WHERE x.project_id = ? AND x.status = 'published' ORDER BY x.finished_at DESC`, p.id);
-  const sum = (rows, key) => rows.reduce((n, r) => n + (r[key] || 0), 0);
-  const totals = (rows) => ({
-    posts: rows.length, views: sum(rows, 'views'), likes: sum(rows, 'likes'), comments: sum(rows, 'comments'), shares: sum(rows, 'shares'), saves: sum(rows, 'saves'),
-  });
 
   const byPlatform = Object.keys(platforms)
     .map((id) => ({ platform: id, ...totals(posts.filter((x) => x.platform === id)) }))
     .filter((r) => r.posts);
 
-  const videoIds = [...new Set(posts.map((x) => x.video_id))];
-  const byVideo = videoIds.map((id) => {
-    const rows = posts.filter((x) => x.video_id === id);
-    return { videoId: id, title: rows[0].video_title, hasThumb: rows[0].has_thumb, ...totals(rows), posts: rows };
-  }).sort((a, b) => b.views - a.views);
+  // Campaign by campaign, each with its published posts underneath.
+  const campaigns = campaignTree(p.id, `AND x.status = 'published'`).filter((c) => c.posts.length);
 
   // Totals over time: at each point, every post contributes its latest reading so far.
   // Hourly points while the history is under three days old, daily after that.
@@ -455,33 +526,15 @@ api.get('/projects/:projectId/analytics', (req, res) => {
     else timeline.push(point);
   }
 
-  res.json({ totals: totals(posts), byPlatform, byVideo, timeline: timeline.slice(-90) });
+  res.json({ totals: totals(posts), byPlatform, campaigns, timeline: timeline.slice(-90), schedule: worker.metricsSchedule(req.user.id) });
 });
 
-// --- warm-ups -------------------------------------------------------------------
-
-api.get('/projects/:projectId/warmups', (req, res) => {
-  const p = project(req);
-  res.json({
-    warmups: all(
-      `SELECT w.*, a.label AS account_label, a.platform FROM warmups w JOIN accounts a ON a.id = w.account_id
-       WHERE a.project_id = ? ORDER BY w.id DESC LIMIT 50`, p.id,
-    ),
-  });
-});
-
-api.post('/accounts/:id/warmups', (req, res) => {
-  const a = account(req);
-  res.json({ id: createWarmup(a, req.body).id });
-});
-
-api.post('/warmups/:id/cancel', (req, res) => {
-  const w = get(
-    `SELECT w.id FROM warmups w JOIN accounts a ON a.id = w.account_id JOIN projects p ON p.id = a.project_id
-     WHERE w.id = ? AND p.user_id = ?`, req.params.id, req.user.id,
-  ) || raise(notFound());
-  worker.cancelWarmup(w.id);
-  res.json({ ok: true });
+// How often analytics are collected on their own: every 1, 12 or 24 hours, or 0 for never.
+api.put('/settings/analytics', (req, res) => {
+  const hours = Number(req.body.everyHours);
+  if (!worker.METRICS_INTERVALS.includes(hours)) throw bad('Choose off, every hour, every 12 hours or every 24 hours.');
+  run('UPDATE users SET metrics_every_hours = ? WHERE id = ?', hours, req.user.id);
+  res.json({ schedule: worker.metricsSchedule(req.user.id) });
 });
 
 // --- settings -------------------------------------------------------------------

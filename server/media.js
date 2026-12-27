@@ -43,6 +43,21 @@ export async function makeThumb(file, videoId, duration) {
   }
 }
 
+export const picturePath = (campaignId) => path.join(DIRS.pictures, `campaign-${campaignId}.jpg`);
+
+/** Saves one full-size frame of a video as a JPEG. `width` scales it down (for previews). */
+export async function makePicture(file, at, out, width = 0) {
+  try {
+    await exec('ffmpeg', [
+      '-y', '-v', 'error', '-ss', String(Math.max(0, Number(at) || 0)), '-i', file,
+      '-frames:v', '1', '-q:v', '2', ...(width ? ['-vf', `scale=${width}:-2`] : []), out,
+    ]);
+    return fs.existsSync(out) && fs.statSync(out).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Reads a Markdown caption sheet of the shape used in marketing/shorts/shorts.md:
  *

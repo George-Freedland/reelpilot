@@ -10,6 +10,7 @@ export default {
   sessionCookies: ['li_at'],
   limits: { caption: 3000 },
   usesTitle: false,
+  kinds: ['video', 'image', 'text'],
   notes: 'Posts to your personal feed. To post as a company page, set the account\'s start page to that page\'s admin "Create a post" address.',
 
   async detectHandle(page) {
@@ -18,20 +19,30 @@ export default {
     return /linkedin\.com\/in\/([^/?#]+)/.exec(page.url())?.[1]?.replace(/^me$/, '') || null;
   },
 
-  async upload(flow, { video, text, account }) {
+  async upload(flow, { kind, video, image, text, account }) {
     const { page } = flow;
+    const media = kind === 'video' ? video : kind === 'image' ? image : null;
     await flow.goto(account.start_url || 'https://www.linkedin.com/feed/');
-    await flow.click('add-video', 'the Video button in the "Start a post" box', [
-      'button[aria-label="Add a video"]', 'button[aria-label*="video" i]', '.share-box-feed-entry__top-bar button:has-text("Video")', 'button:has-text("Video")',
-    ], { timeout: 30000 });
-    await flow.attach('file', 'the video file chooser', [
-      'input#media-editor-file-selector__file-input', 'input[type="file"][accept*="video"]', 'input[type="file"]',
-    ], video.file_path);
-    flow.progress('Uploading the file');
+    if (kind === 'text') {
+      await flow.click('start-post', 'the "Start a post" box', [
+        'button.share-box-feed-entry__trigger', 'button:has-text("Start a post")', '[role="button"]:has-text("Start a post")',
+      ], { timeout: 30000 });
+    } else {
+      const photo = kind === 'image';
+      await flow.click(photo ? 'add-photo' : 'add-video', `the ${photo ? 'Photo' : 'Video'} button in the "Start a post" box`, photo
+        ? ['button[aria-label="Add a photo"]', 'button[aria-label*="photo" i]', '.share-box-feed-entry__top-bar button:has-text("Photo")', 'button:has-text("Photo")']
+        : ['button[aria-label="Add a video"]', 'button[aria-label*="video" i]', '.share-box-feed-entry__top-bar button:has-text("Video")', 'button:has-text("Video")'],
+      { timeout: 30000 });
+      await flow.attach('file', 'the file chooser', photo
+        ? ['input#media-editor-file-selector__file-input', 'input[type="file"][accept*="image"]', 'input[type="file"]']
+        : ['input#media-editor-file-selector__file-input', 'input[type="file"][accept*="video"]', 'input[type="file"]'],
+      media.file_path);
+      flow.progress('Uploading the file');
 
-    await flow.click('next', 'the Next button in the video editor', [
-      'button[aria-label="Next"]', '.share-box-footer__primary-btn', 'div[role="dialog"] button:text-is("Next")',
-    ], { enabled: true, timeout: uploadTimeout(video.size) });
+      await flow.click('next', 'the Next button in the media editor', [
+        'button[aria-label="Next"]', '.share-box-footer__primary-btn', 'div[role="dialog"] button:text-is("Next")',
+      ], { enabled: true, timeout: uploadTimeout(media.size) });
+    }
 
     await flow.write('caption', 'the post text box', [
       'div.ql-editor[contenteditable="true"]', 'div[role="dialog"] div[role="textbox"][contenteditable="true"]',
@@ -39,14 +50,14 @@ export default {
 
     const clicked = await flow.publish('publish', 'the Post button', [
       'button.share-actions__primary-action', 'div[role="dialog"] button:text-is("Post")',
-    ], { timeout: uploadTimeout(video.size) });
+    ], { timeout: uploadTimeout(media?.size || 0) });
     if (!clicked) return { url: null };
 
     flow.progress('Waiting for LinkedIn to accept the post');
     const toast = await flow.waitFor('published', 'the "Post successful" notice', [
       '.artdeco-toast-item a[href*="/feed/update/"]', 'a[href*="/feed/update/"]:has-text("View post")',
       '.artdeco-toast-item:has-text("Post successful")', '.artdeco-toast-item:has-text("processing")', '.artdeco-toast-item',
-    ], { timeout: uploadTimeout(video.size) + 60000 });
+    ], { timeout: uploadTimeout(media?.size || 0) + 60000 });
     const href = await toast.getAttribute('href').catch(() => null)
       || await page.locator('.artdeco-toast-item a[href*="/feed/update/"]').first().getAttribute('href', { timeout: 60000 }).catch(() => null);
     return { url: href ? (href.startsWith('http') ? href : `https://www.linkedin.com${href}`).split('?')[0] : null };

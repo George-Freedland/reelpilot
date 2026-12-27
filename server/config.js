@@ -14,6 +14,8 @@ export const DIRS = {
   thumbs: path.join(DATA_DIR, 'thumbs'),
   profiles: path.join(DATA_DIR, 'profiles'),
   shots: path.join(DATA_DIR, 'shots'),
+  // Pictures taken from a video for picture posts (one per campaign).
+  pictures: path.join(DATA_DIR, 'pictures'),
   // Default home of videos made by the assistant (one folder per project).
   generated: path.join(DATA_DIR, 'generated'),
 };
@@ -31,7 +33,7 @@ export const OPTIONS = {
   concurrency: Math.max(1, Number(process.env.REELPILOT_CONCURRENCY || 2)),
   // Pause between two posts on the same account, in seconds.
   spacingSeconds: Math.max(0, Number(process.env.REELPILOT_SPACING ?? 20)),
-  // Uploads and warm-ups show the browser by default so you can watch and step in.
+  // Posting shows the browser by default so you can watch and step in.
   headlessUploads: flag('REELPILOT_HEADLESS', false),
   // Analytics reads run without a window by default.
   headlessMetrics: flag('REELPILOT_HEADLESS_METRICS', true),

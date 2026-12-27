@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Command line client for a running ReelPilot server. It lets a script or a
-// coding agent queue uploads with one command instead of driving a browser.
+// coding agent start campaigns with one command instead of driving a browser.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,12 +11,16 @@ const HELP = `reelpilot <command>
   login <token> [--url http://127.0.0.1:4747]   save an API token (create one in Settings)
   projects                                      list projects
   accounts  --project <name>                    list a project's accounts
-  upload    --project <name> --dir <folder>     import a folder and post every video in it
-            --project <name> <file.mp4> ...     or upload specific files
-            [--platforms instagram,tiktok,youtube,x,linkedin]   default: every connected account
-            [--warmup <minutes>] [--dry-run] [--at <ISO time>] [--wait]
+  upload    --project <name> --dir <folder>     import a folder and start a campaign for every video in it
+            --project <name> <file.mp4> ...     or for specific files
+            [--as video|picture]                send the video, or a picture taken from it (default: video)
+  post      --project <name> --text "..."       start a text-only campaign (X, LinkedIn)
+            [--title "..."] [--hashtags "#a #b"]
+  options for upload and post:
+            [--platforms instagram,tiktok,youtube,x,linkedin]   default: every connected account that takes the format
+            [--dry-run] [--at <ISO time>] [--wait]
   status    --project <name>                    recent posts and their state
-  analytics --project <name>                    totals and per-video numbers
+  analytics --project <name>                    totals and per-campaign numbers
 `;
 
 function parseArgs(argv) {
@@ -91,73 +95,68 @@ const commands = {
 
   async accounts({ flags }) {
     const project = await findProject(flags.project);
-    const { accounts } = await api('GET', `/projects/${project.id}/accounts`);
-    table(accounts.map((a) => ({ id: a.id, platform: a.platform, name: a.label, handle: a.handle || '', status: a.status })));
+    const kind = { video: 'video', picture: 'image', image: 'image' }[flags.as || 'video'];
+    if (!kind) throw new Error('--as takes video or picture.');
+    const postIds = [];
+    for (const v of videos) postIds.push(...await startCampaign(project, flags, kind, { videoId: v.id }));
+    console.log(`Started ${videos.length} campaign(s), ${postIds.length} post(s).`);
+    if (flags.wait) await waitFor(project, postIds);
   },
 
-  async upload({ flags, rest }) {
+  async post({ flags }) {
     const project = await findProject(flags.project);
-    let videos;
-    if (flags.dir) {
-      const dir = path.resolve(String(flags.dir));
-      const result = await api('POST', `/projects/${project.id}/videos/import`, { dir });
-      const all = (await api('GET', `/projects/${project.id}/videos`)).videos;
-      videos = all.filter((v) => path.dirname(v.file_path) === dir);
-      console.log(`Imported ${result.videos.length} new video(s), ${result.skipped} already in the library.`);
-    } else if (rest.length) {
-      const form = new FormData();
-      for (const file of rest) form.append('files', new Blob([fs.readFileSync(file)]), path.basename(file));
-      videos = (await api('POST', `/projects/${project.id}/videos`, form)).videos;
-    } else {
-      throw new Error('Pass --dir <folder> or one or more video files.');
-    }
-
-    const { accounts } = await api('GET', `/projects/${project.id}/accounts`);
-    const wanted = flags.platforms ? String(flags.platforms).split(',').map((s) => s.trim().toLowerCase()) : null;
-    const targets = accounts.filter((a) => a.status === 'connected' && (!wanted || wanted.includes(a.platform)));
-    if (!targets.length) throw new Error('No connected accounts match. Connect accounts in the ReelPilot dashboard first.');
-
-    const { postIds } = await api('POST', `/projects/${project.id}/batches`, {
-      videoIds: videos.map((v) => v.id),
-      accountIds: targets.map((a) => a.id),
-      dryRun: !!flags['dry-run'],
-      warmupMinutes: Number(flags.warmup) || 0,
-      scheduledAt: flags.at || null,
+    if (!flags.text || flags.text === true) throw new Error('Pass --text "what to post".');
+    const postIds = await startCampaign(project, flags, 'text', {
+      title: flags.title === true ? '' : flags.title || '', description: String(flags.text), hashtags: flags.hashtags === true ? '' : flags.hashtags || '',
     });
-    console.log(`Queued ${postIds.length} post(s): ${videos.length} video(s) to ${targets.map((a) => a.platform).join(', ')}.`);
-    if (!flags.wait) return;
-
-    const done = new Set();
-    for (;;) {
-      const { posts } = await api('GET', `/projects/${project.id}/posts`);
-      const mine = posts.filter((p) => postIds.includes(p.id));
-      for (const p of mine) {
-        if (!['queued', 'warming_up', 'uploading'].includes(p.status) && !done.has(p.id)) {
-          done.add(p.id);
-          console.log(`${p.status.padEnd(12)} ${p.platform.padEnd(10)} ${p.video_title}${p.post_url ? `  ${p.post_url}` : ''}${p.error ? `  (${p.error})` : ''}`);
-        }
-      }
-      if (done.size === postIds.length) break;
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-    const { posts } = await api('GET', `/projects/${project.id}/posts`);
-    const ok = (s) => ['published', 'dry_run_ok'].includes(s);
-    if (posts.some((p) => postIds.includes(p.id) && !ok(p.status))) process.exitCode = 1;
+    console.log(`Started a text campaign, ${postIds.length} post(s).`);
+    if (flags.wait) await waitFor(project, postIds);
   },
 
   async status({ flags }) {
     const project = await findProject(flags.project);
     const { posts } = await api('GET', `/projects/${project.id}/posts`);
-    table(posts.slice(0, 40).map((p) => ({ id: p.id, status: p.status, platform: p.platform, video: p.video_title, views: p.views ?? '', link: p.post_url || '' })));
+    table(posts.slice(0, 40).map((p) => ({ id: p.id, status: p.status, platform: p.platform, format: p.kind, campaign: p.campaign_name, views: p.views ?? '', link: p.post_url || '' })));
   },
 
   async analytics({ flags }) {
     const project = await findProject(flags.project);
     const a = await api('GET', `/projects/${project.id}/analytics`);
     console.log(`${a.totals.posts} posts, ${a.totals.views} views, ${a.totals.likes} likes, ${a.totals.comments} comments\n`);
-    table(a.byVideo.map((v) => ({ video: v.title, views: v.views, likes: v.likes, comments: v.comments, platforms: v.posts.map((p) => p.platform).join(',') })));
+    table(a.campaigns.map((c) => ({ campaign: c.name, views: c.totals.views, likes: c.totals.likes, comments: c.totals.comments, platforms: c.posts.map((p) => p.platform).join(',') })));
   },
 };
+
+/** Starts one campaign on every connected account that takes this format (or on --platforms). */
+async function startCampaign(project, flags, kind, content) {
+  const [{ accounts }, { platforms }] = await Promise.all([api('GET', `/projects/${project.id}/accounts`), api('GET', '/platforms')]);
+  const takes = (a) => (platforms.find((p) => p.id === a.platform)?.kinds || ['video']).includes(kind);
+  const wanted = flags.platforms ? String(flags.platforms).split(',').map((s) => s.trim().toLowerCase()) : null;
+  const targets = accounts.filter((a) => a.status === 'connected' && takes(a) && (!wanted || wanted.includes(a.platform)));
+  if (!targets.length) throw new Error('No connected account matches. Connect accounts in the ReelPilot dashboard first.');
+  const { postIds } = await api('POST', `/projects/${project.id}/campaigns`, {
+    ...content, kind, accountIds: targets.map((a) => a.id), dryRun: !!flags['dry-run'], scheduledAt: flags.at || null,
+  });
+  return postIds;
+}
+
+/** Prints each post as it finishes; the exit code says whether all of them went through. */
+async function waitFor(project, postIds) {
+  const done = new Set();
+  for (;;) {
+    const { posts } = await api('GET', `/projects/${project.id}/posts`);
+    for (const p of posts.filter((x) => postIds.includes(x.id))) {
+      if (!['queued', 'uploading'].includes(p.status) && !done.has(p.id)) {
+        done.add(p.id);
+        console.log(`${p.status.padEnd(12)} ${p.platform.padEnd(10)} ${p.campaign_name}${p.post_url ? `  ${p.post_url}` : ''}${p.error ? `  (${p.error})` : ''}`);
+      }
+    }
+    if (done.size === postIds.length) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  const { posts } = await api('GET', `/projects/${project.id}/posts`);
+  if (posts.some((p) => postIds.includes(p.id) && !['published', 'dry_run_ok'].includes(p.status))) process.exitCode = 1;
+}
 
 const [command, ...argv] = process.argv.slice(2);
 if (!command || !commands[command]) {
