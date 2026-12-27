@@ -4,7 +4,7 @@
   "description": "Local-first cross-posting for short videos: upload once, publish to Instagram, TikTok, YouTube, X and LinkedIn through your own logged-in browser, then track every post.",
   "type": "module",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "engines": {
     "node": ">=20"
   },

@@ -244,3 +244,7 @@ bin/desktop-icon.mjs  makes the desktop icon
 - Your own photos (pictures come from a video frame), carousels, YouTube thumbnails and playlists, cover selection, per-post privacy settings.
 - Providers other than Anthropic for the assistant and AI assist.
 - Videos beyond animated text, pictures and music: no screen recordings, voice-over or stock footage yet.
+
+## License
+
+[MIT](LICENSE). Use it, change it and share it freely; it comes with no warranty.
