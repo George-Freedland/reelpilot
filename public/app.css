@@ -251,3 +251,10 @@ label.inline select { width: auto; }
 .camp .name b { display: block; }
 #video-pick { grid-template-columns: repeat(auto-fill, minmax(120px, 150px)); }
 #video-pick input[type=radio] { position: absolute; top: 8px; left: 8px; width: 18px; height: 18px; }
+
+/* warm-up and suggestions */
+.target .warm { flex: none; width: 150px; margin: 0; }
+#warmup-row { border-top: 1px solid var(--line); padding-top: 12px; }
+.ideas { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.ideas li { display: grid; gap: 2px; padding-left: 12px; border-left: 3px solid var(--accent); }
+@media (max-width: 700px) { .target .warm { width: 100%; } }

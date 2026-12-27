@@ -202,6 +202,32 @@ export async function adaptCaptions(userId, video, platformIds) {
   });
 }
 
+/** Turns a project's numbers into a few ideas for what to post next. */
+export async function writeSuggestions(userId, facts) {
+  const { suggestions } = await askJson(userId, 'suggestions', {
+    system:
+      'You advise one creator on what to post next on their social accounts, from their own results. '
+      + 'Give 3 to 5 suggestions for the next campaigns: what subject or angle to repeat, which platform and format (video, picture from the video, text only) to use, when to post, what to change in the text or hashtags. '
+      + 'Base every suggestion on the numbers given and name the number that supports it. Do not invent results, audiences or trends that are not in the data. '
+      + 'With few campaigns, say what to try next to learn the most, rather than drawing conclusions. '
+      + 'Each suggestion has a title of at most 8 words that says what to do, and a detail of one or two plain sentences. No hashtags or emoji in the titles.',
+    prompt: `Results so far, as JSON:\n${JSON.stringify(facts, null, 1)}`,
+    schema: {
+      type: 'object',
+      properties: {
+        suggestions: {
+          type: 'array',
+          items: { type: 'object', properties: { title: { type: 'string' }, detail: { type: 'string' } }, required: ['title', 'detail'], additionalProperties: false },
+        },
+      },
+      required: ['suggestions'],
+      additionalProperties: false,
+    },
+    maxTokens: 4000,
+  });
+  return suggestions.slice(0, 5).map((s) => ({ title: String(s.title).slice(0, 120), detail: String(s.detail).slice(0, 600) }));
+}
+
 /** Last resort for analytics: read the numbers out of the page text. */
 export async function extractMetrics(userId, platformName, pageText) {
   const count = { type: ['integer', 'null'] };

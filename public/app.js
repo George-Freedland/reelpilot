@@ -232,7 +232,7 @@ const views = {
             <span class="muted">or import a folder or one video file on this machine without copying it:</span>
           </div>
           <form class="row" data-submit="importFolder">
-            <input class="grow" style="width:auto" name="dir" placeholder="~/Code/seedhub/marketing/shorts or ~/Videos/clip.mp4" required>
+            <input class="grow" style="width:auto" name="dir" placeholder="~/Videos/shorts or ~/Videos/clip.mp4" required>
             <button>Import</button>
           </form>
           <p class="muted small" style="margin:0">Importing also reads captions from a Markdown sheet in that folder (<code>**Title:**</code>, <code>**Description:**</code>, <code>**Hashtags:**</code> under a heading naming each file), or from <code>clip.json</code> / <code>clip.txt</code> next to <code>clip.mp4</code>.</p>
@@ -286,12 +286,21 @@ const views = {
             <p class="muted small" style="margin:0">Each platform gets this in its own shape: X is kept to 280 characters, YouTube uses the title separately. <button type="button" class="link" data-act="videoText" id="video-text">Use the video's saved text</button></p>
           </div>
           <div class="card fields">
-            <div class="row"><h2 class="grow">2. Where it goes</h2><button type="button" class="link" data-act="tickTargets">All / none</button></div>
+            <div class="row"><h2 class="grow">2. Where it goes</h2>${accounts.some((a) => platform(a.platform).feed) ? h`<button type="button" class="link" data-act="tickWarm">Warm up all / none</button>` : ''}<button type="button" class="link" data-act="tickTargets">All / none</button></div>
             <div class="targets">${accounts.map((a) => h`<div class="target" data-kinds="${platform(a.platform).kinds.join(',')}" data-connected="${a.status === 'connected' ? 1 : 0}">
               <label class="pick grow"><input type="checkbox" name="accountIds" value="${a.id}">
                 <span class="grow">${plat(a.platform)} <span class="muted">${a.label}${a.handle ? ` · ${a.handle}` : ''}</span><span class="muted small why"></span></span></label>
               <select name="kind-${a.id}" aria-label="What ${a.label} gets">${platform(a.platform).kinds.map((k) => h`<option value="${k}">${KIND[k]}</option>`)}</select>
+              ${platform(a.platform).feed ? h`<label class="check warm" title="Watch the ${platform(a.platform).feed} on this account before posting"><input type="checkbox" name="warm-${a.id}"> Warm up first</label>` : h`<span class="warm muted small">no feed to warm up on</span>`}
             </div>`)}</div>
+            <div class="fields" id="warmup-row" hidden>
+              <div class="row">
+                <label style="max-width:230px">Warm-up length <span class="hint">minutes on the feed, 1 to 15</span>
+                  <input type="number" name="warmupMinutes" min="1" max="15" step="1" value="3"></label>
+                <label class="check"><input type="checkbox" name="warmupLikes" checked> Like a few clips along the way (3 at most)</label>
+              </div>
+              <span class="muted small">Before a ticked account posts, ReelPilot opens its Reels, For You or Shorts feed in that account's own window and watches clips for this long, the way you would before posting. It never comments, follows or messages. A dry run skips it. This is automated activity on your account, which platforms restrict, so keep it short.</span>
+            </div>
             <div class="row" id="picture-row" hidden>
               <img id="picture-preview" class="frame" alt="The picture that will be posted">
               <label style="max-width:240px">Picture taken at <span class="hint">seconds into the video</span>
@@ -358,6 +367,7 @@ const views = {
             <span class="muted small">${s.running ? 'Collecting now…' : when}${s.everyHours ? ' The schedule covers all your projects and runs while ReelPilot is open.' : ''}</span>
           </div>
         ${a.totals.posts ? h`
+          ${suggestionCard(a.suggestions)}
           <div class="tiles">${['views', 'likes', 'comments', 'shares', 'saves'].map((k) => h`<div class="card tile"><b>${compact(a.totals[k])}</b><span class="muted">${k[0].toUpperCase() + k.slice(1)}</span></div>`)}</div>
           <div class="card"><h2>Views over time</h2>${lineChart(a.timeline)}</div>
           <div class="card table-wrap"><h2>By platform</h2><table class="table">
@@ -454,6 +464,11 @@ const views = {
             </div>
             <div class="row"><button class="primary">Save</button><button type="button" data-act="logout">Sign out</button></div>
           </form>
+          <div class="card row">
+            <div class="grow"><h2 style="margin:0">Stop ReelPilot</h2>
+              <span class="muted">Closes ReelPilot on this computer. Scheduled campaigns and analytics wait until it is started again, from the desktop icon or the start file.</span></div>
+            <button class="danger" data-act="stopServer">Stop ReelPilot</button>
+          </div>
         </div>`;
     },
   },
@@ -468,7 +483,7 @@ function postTable(posts) {
     <tr><th>Where</th><th>Sent as</th><th>Status</th><th class="num">Views</th><th class="num">Likes</th><th>When</th><th></th></tr>
     ${posts.map((p) => h`<tr>
       <td><button class="link" data-act="postDetail" data-id="${p.id}">${plat(p.platform)}</button><div class="muted small">${p.account_label}</div></td>
-      <td>${KIND[p.kind] || p.kind}</td>
+      <td>${KIND[p.kind] || p.kind}${p.warmup_minutes ? h`<div class="muted small">${p.warmup_done_at ? `warmed up: ${p.warmup_watched} watched${p.warmup_liked ? `, ${p.warmup_liked} liked` : ''}` : `${p.warmup_minutes} min warm-up first`}</div>` : ''}</td>
       <td>${statusChip(p)}${p.dry_run && ACTIVE.includes(p.status) ? h` <span class="chip">dry run</span>` : ''}
         ${p.progress ? h`<div class="muted small">${p.progress}</div>` : ''}
         ${p.error && !ACTIVE.includes(p.status) ? h`<div class="muted small truncate" style="max-width:280px" title="${p.error}">${p.error}</div>` : ''}</td>
@@ -519,8 +534,20 @@ function postActions(p) {
   if (ACTIVE.includes(p.status)) return h`<button data-act="cancelPost" data-id="${p.id}">Cancel</button>`;
   if (p.status === 'dry_run_ok') return h`<button class="primary" data-act="retryPost" data-id="${p.id}" data-real="1">Post for real</button>`;
   if (p.status === 'unconfirmed') return h`<button data-act="postDetail" data-id="${p.id}">Resolve</button>`;
-  if (['failed', 'canceled', 'needs_login'].includes(p.status)) return h`<button data-act="retryPost" data-id="${p.id}">Retry</button>`;
+  if (['failed', 'canceled', 'needs_login'].includes(p.status)) return h`<button data-act="retryPost" data-id="${p.id}">Retry</button><button data-act="postDetail" data-id="${p.id}" title="You posted this one yourself: paste its link">Posted by hand</button>`;
   return h`<button data-act="postDetail" data-id="${p.id}">Details</button>`;
+}
+
+// What to post next, worked out after each analytics run.
+function suggestionCard(sug) {
+  if (!sug || (!sug.items.length && !sug.aiItems.length)) return '';
+  const rows = (items) => h`<ul class="ideas">${items.map((i) => h`<li><b>${i.title}</b><span class="muted">${i.detail}</span></li>`)}</ul>`;
+  return h`<div class="card fields">
+    <div class="row"><h2 class="grow">What to post next</h2><span class="muted small">from your numbers · updated ${ago(sug.at)}</span></div>
+    ${sug.items.length ? rows(sug.items) : ''}
+    ${sug.aiItems.length ? h`<div class="row"><h3 class="grow" style="margin:0">Ideas written by AI</h3><span class="muted small">written ${ago(sug.aiAt)} from the same numbers</span></div>${rows(sug.aiItems)}`
+      : state.user?.ai?.enabled ? '' : h`<span class="muted small">These are worked out from your numbers each time analytics are collected. With AI assist turned on in <a href="#/settings">Settings</a>, a model also writes ideas for the next campaign, twice a day at most, on your own API key.</span>`}
+  </div>`;
 }
 
 function lineChart(points) {
@@ -555,7 +582,7 @@ function renderAuth() {
       <label>Password${login ? '' : h` <span class="hint">at least 8 characters</span>`}<input type="password" name="password" autocomplete="${login ? 'current-password' : 'new-password'}" required minlength="${login ? 1 : 8}"></label>
       <button class="primary big" style="justify-content:center">${login ? 'Sign in' : 'Create account'}</button>
     </form>
-    <p class="muted small" style="margin:0">Accounts live only in this machine's ReelPilot database.</p>
+    <p class="muted small" style="margin:0">Accounts live only in this machine's ReelPilot database. New here? <a href="/walkthrough.mp4" target="_blank" rel="noopener">Watch the 3-minute walkthrough</a>.</p>
   </div></div>`.s;
 }
 
@@ -575,6 +602,7 @@ function renderShell(body) {
         <div class="pop">
           <div class="who"><b class="truncate">${state.user.name}</b><span class="muted small truncate">${state.user.email}</span></div>
           <a href="#/settings">Settings and API keys</a>
+          <a href="/walkthrough.mp4" target="_blank" rel="noopener">Walkthrough video</a>
           <button data-act="logout">Sign out</button>
         </div>
       </details>
@@ -707,7 +735,7 @@ async function refreshHomeSide() {
 
 const newProjectCard = () => h`<div class="card stack" style="max-width:460px">
   <h2>Create a project</h2>
-  <p class="muted">A project groups one brand's accounts and videos, for example "SeedHub" or "Moonshine Valley".</p>
+  <p class="muted">A project groups one brand's accounts and videos, for example "Corner Coffee" or a client's name.</p>
   <form class="fields" data-submit="createProject"><label>Project name<input name="name" required maxlength="60"></label><div><button class="primary">Create project</button></div></form>
 </div>`;
 
@@ -855,6 +883,11 @@ function postDialog({ post, logs, metrics }) {
       <form class="row" data-submit="resolvePost" data-id="${post.id}"><input class="grow" style="width:auto" name="postUrl" placeholder="Link to the post (optional)">
         <button class="primary">Yes, mark as published</button></form>
       <div><button data-act="markFailed" data-id="${post.id}">No, it did not post</button></div></div>` : ''}
+    ${['failed', 'canceled', 'needs_login'].includes(post.status) ? h`<div class="card fields">
+      <b>Did not go out? Two ways to finish it</b>
+      <span class="muted">Press <b>Retry</b> to send just this one again${post.status === 'needs_login' ? ', after connecting the account again under Accounts' : ''}. Or post it yourself on ${platform(post.platform).name}, then paste the link here: it is marked as published and its numbers are collected with the rest.</span>
+      <form class="row" data-submit="resolvePost" data-id="${post.id}"><input class="grow" style="width:auto" name="postUrl" type="url" placeholder="https://… link to the post you made by hand">
+        <button>I posted it myself</button></form></div>` : ''}
     ${post.status === 'published' ? h`<div class="card fields">
       ${post.post_url ? h`<div class="row"><a class="grow truncate" href="${post.post_url}" target="_blank" rel="noopener">${post.post_url}</a>
           <button data-act="refreshPost" data-id="${post.id}">Refresh numbers</button></div>`
@@ -867,7 +900,7 @@ function postDialog({ post, logs, metrics }) {
     <div><h3>Steps${post.ai_calls ? ` · ${post.ai_calls} AI assist call${post.ai_calls === 1 ? '' : 's'}` : ''}</h3>
       <div class="log">${logs.length ? logs.map((l) => h`<div class="${l.level}">${parseTime(l.at).toLocaleTimeString()}  ${l.message}</div>`) : 'Not started yet.'}</div></div>
     ${post.has_shot ? h`<div><h3>${post.status === 'dry_run_ok' ? 'What would have been posted' : 'Where it stopped'}</h3><img class="shot" src="/api/posts/${post.id}/shot?t=${Date.now()}" alt="${post.status === 'dry_run_ok' ? 'Screenshot of the page just before the final post button' : 'Screenshot of the browser when the upload stopped'}"></div>` : ''}
-    <div class="row">${postActions(post).s.includes('postDetail') ? '' : postActions(post)}
+    <div class="row">${['failed', 'canceled', 'needs_login'].includes(post.status) ? h`<button class="primary" data-act="retryPost" data-id="${post.id}">Retry</button>` : postActions(post).s.includes('postDetail') ? '' : postActions(post)}
       ${ACTIVE.includes(post.status) ? '' : h`<button class="danger right" data-act="removePost" data-id="${post.id}">Remove from list</button>`}</div>`, String(post.id));
 }
 
@@ -896,8 +929,15 @@ const actions = {
   },
   tickTargets(_, el) {
     const form = el.closest('form');
-    const boxes = [...form.querySelectorAll('.target input[type=checkbox]:not(:disabled)')];
+    const boxes = [...form.querySelectorAll('.target input[name=accountIds]:not(:disabled)')];
     const all = boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !all; });
+    changes.campaignForm(boxes[0] || null, form);
+  },
+  tickWarm(_, el) {
+    const form = el.closest('form');
+    const boxes = [...form.querySelectorAll('.target .warm input:not(:disabled)')];
+    const all = boxes.length > 0 && boxes.every((b) => b.checked);
     boxes.forEach((b) => { b.checked = !all; });
     changes.campaignForm(boxes[0] || null, form);
   },
@@ -1046,6 +1086,16 @@ const actions = {
   },
 
   // settings
+  stopServer() {
+    openDialog(h`<h2 style="margin:0">Stop ReelPilot?</h2>
+      <p class="muted">Posts that are going out right now are interrupted and end as "Check needed". Start ReelPilot again from the desktop icon or the start file.</p>
+      <div class="row"><button class="danger" data-act="stopServerNow">Stop ReelPilot</button><button data-act="closeDialog">Keep it running</button></div>`);
+  },
+  async stopServerNow() {
+    await api('POST', '/shutdown');
+    events?.close();
+    document.body.innerHTML = '<main style="display:grid;place-items:center;min-height:100vh;text-align:center"><div><h1>ReelPilot is stopped</h1><p class="muted">Start it again from the desktop icon or the start file, then reload this page.</p></div></main>';
+  },
   async removeKey({ id, label }) {
     if (!confirm(`Remove the saved key "${label}"?`)) return;
     state.user = (await api('DELETE', `/settings/keys/${id}`)).user;
@@ -1132,13 +1182,15 @@ const submits = {
   async startCampaign(data, form) {
     const targets = [...form.querySelectorAll('.target')]
       .filter((row) => row.querySelector('input[type=checkbox]').checked)
-      .map((row) => ({ accountId: Number(row.querySelector('input[type=checkbox]').value), kind: row.querySelector('select').value }));
+      .map((row) => ({ accountId: Number(row.querySelector('input[type=checkbox]').value), kind: row.querySelector('select').value, warmup: !!row.querySelector('.warm input')?.checked }));
     const { postIds } = await api('POST', `/projects/${pid()}/campaigns`, {
       name: data.name,
       videoId: data.content === 'video' ? Number(data.videoId) : null,
       title: data.title, description: data.description, hashtags: data.hashtags,
       pictureAt: targets.some((t) => t.kind === 'image') ? Number(data.pictureAt) : null,
       targets,
+      warmupMinutes: targets.some((t) => t.warmup) ? Number(data.warmupMinutes) || 3 : 0,
+      warmupLikes: !!data.warmupLikes,
       dryRun: !!data.dryRun,
       scheduledAt: data.scheduledAt ? new Date(data.scheduledAt).toISOString() : null,
     });
@@ -1269,6 +1321,7 @@ const changes = {
 
     const reset = !el || el.name === 'content';
     const sent = {};
+    let warming = 0;
     for (const row of form.querySelectorAll('.target')) {
       const box = row.querySelector('input[type=checkbox]');
       const select = row.querySelector('select');
@@ -1280,6 +1333,12 @@ const changes = {
       if (!usable) box.checked = false;
       box.disabled = !usable;
       select.disabled = !box.checked;
+      const warm = row.querySelector('.warm input');
+      if (warm) {
+        warm.disabled = !box.checked;
+        if (!box.checked) warm.checked = false;
+        if (warm.checked) warming += 1;
+      }
       row.querySelector('.why').textContent = row.dataset.connected !== '1' ? ' · connect it first' : allowed.length ? '' : ' · takes no text-only posts';
       if (box.checked) sent[select.value] = (sent[select.value] || 0) + 1;
     }
@@ -1293,6 +1352,8 @@ const changes = {
 
     const total = Object.values(sent).reduce((n, v) => n + v, 0);
     const parts = Object.entries(sent).map(([k, n]) => `${KIND[k]} to ${n} account${n === 1 ? '' : 's'}`);
+    $('#warmup-row').hidden = !warming;
+    if (warming) parts.push(`${Number(field('warmupMinutes').value) || 3} min warm-up on ${warming}`);
     $('#compose-summary').textContent = total ? parts.join(' · ') : 'Pick at least one account.';
     const go = $('#compose-go');
     go.disabled = !total;
@@ -1342,6 +1403,7 @@ document.addEventListener('click', (e) => {
   if (menu && (!e.target.closest('.menu') || e.target.closest('.pop a, .pop button'))) menu.removeAttribute('open');
 });
 
-window.addEventListener('hashchange', () => { readRoute(); render(); });
+// A new page starts at its top, not where the last one was scrolled to.
+window.addEventListener('hashchange', () => { readRoute(); window.scrollTo(0, 0); render(); });
 
 start().catch((err) => { app.textContent = `ReelPilot could not start: ${err.message}`; });

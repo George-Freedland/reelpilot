@@ -34,7 +34,7 @@ const page = (title, body, user) => `<!doctype html>
   .reel { height: 86vh; display: flex; flex-direction: column; justify-content: flex-end; scroll-snap-align: start; }
   .muted { color: #64748b; }
 </style></head><body>
-<header><b>Sandbox</b>${user ? `<a href="/sandbox/">Home</a><a href="/sandbox/upload">Upload</a><span data-test="me">@${esc(user)}</span>` : ''}</header>
+<header><b>Sandbox</b>${user ? `<a href="/sandbox/">Home</a><a href="/sandbox/feed">Feed</a><a href="/sandbox/upload">Upload</a><span data-test="me">@${esc(user)}</span>` : ''}</header>
 <main>${body}</main></body></html>`;
 
 function stats(post) {
@@ -140,3 +140,23 @@ sandboxSite.get('/p/:id', (req, res) => {
     <p data-test="stats"><b>${statLine(stats(post))}</b></p></div>`, me(req)));
 });
 
+sandboxSite.get('/feed', (req, res) => {
+  const names = ['latte art in 20 seconds', 'my desk setup', 'three chords, one song', 'sunrise run', 'how I plan a week', 'tiny apartment tour', 'the fastest pasta', 'studio day', 'street food crawl', 'one-minute stretch'];
+  const reels = Array.from({ length: 40 }, (_, i) => `<div class="card reel" data-reel="${i}">
+      <h3>${names[i % names.length]}</h3><p class="muted">@creator${i + 1}</p>
+      <div><button type="button" data-test="like">Like</button></div></div>`).join('');
+  res.send(page('Feed', `<div id="feed">${reels}</div>
+    <script>
+      let at = 0;
+      const reels = [...document.querySelectorAll('.reel')];
+      addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault();
+        at = Math.max(0, Math.min(reels.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)));
+        reels[at].scrollIntoView({ block: 'center' });
+      });
+      document.getElementById('feed').onclick = (e) => {
+        if (e.target.dataset.test === 'like') { e.target.classList.toggle('on'); e.target.textContent = e.target.classList.contains('on') ? 'Liked' : 'Like'; }
+      };
+    </script>`, me(req)));
+});

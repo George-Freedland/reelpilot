@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount } from './util.js';
+import { parseCount, clickInViewport } from './util.js';
 
 export default {
   id: 'youtube',
@@ -10,6 +10,13 @@ export default {
   sessionCookies: ['SAPISID', '__Secure-3PAPISID'],
   limits: { title: 100, caption: 5000 },
   kinds: ['video'],
+  // The short-video feed watched during a warm-up.
+  feed: {
+    name: 'Shorts feed',
+    url: 'https://www.youtube.com/shorts',
+    next: (page) => page.keyboard.press('ArrowDown'),
+    like: (page) => clickInViewport(page, 'ytd-reel-video-renderer[is-active] button[aria-label^="like this video" i][aria-pressed="false"], ytd-reel-video-renderer[is-active] #like-button button, button[aria-label^="like this video" i][aria-pressed="false"]'),
+  },
   usesTitle: true,
   notes: 'Vertical videos up to 3 minutes are published as Shorts automatically.',
 

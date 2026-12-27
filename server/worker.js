@@ -9,12 +9,14 @@ import { Flow } from './browser/flow.js';
 import { platforms, isSignedIn } from './platforms/index.js';
 import { clean, hasAnyMetric } from './platforms/util.js';
 import { makeSelectorHelper, extractMetrics } from './llm.js';
+import { refreshSuggestions } from './insights.js';
 
 // The worker owns everything that drives a browser: connecting accounts,
-// posting and reading analytics. One account never has two
+// warming up on the feed, posting and reading analytics. One account never has two
 // things happening at once (withBrowser serialises per account).
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rand = (min, max) => min + Math.random() * (max - min);
 
 class NeedsLogin extends Error {}
 class Canceled extends Error {}
@@ -119,7 +121,40 @@ export async function checkAccount(account) {
 }
 
 // ---------------------------------------------------------------------------
-// Uploads
+// Feed warm-up
+// ---------------------------------------------------------------------------
+
+export const WARMUP_LIMITS = { minutes: 15, likes: 5 };
+
+/**
+ * Watches the platform's short-video feed the way a person would before
+ * posting: stay on a clip, sometimes like it, move to the next one. It never
+ * comments, follows or messages.
+ */
+async function browseFeed(page, platform, { minutes, maxLikes }, onTick, shouldStop) {
+  const feed = platform.feed;
+  const [minDwell, maxDwell] = platform.id === 'sandbox' ? [250, 600] : [4000, 17000];
+  await page.goto(feed.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await sleep(platform.id === 'sandbox' ? 300 : 4000);
+  const end = Date.now() + minutes * 60e3;
+  let watched = 0;
+  let liked = 0;
+  while (Date.now() < end && !shouldStop()) {
+    await sleep(Math.min(rand(minDwell, maxDwell), Math.max(0, end - Date.now())));
+    if (shouldStop()) break;
+    watched += 1;
+    if (liked < maxLikes && Math.random() < 0.25) {
+      if (await Promise.resolve(feed.like(page)).catch(() => false)) liked += 1;
+      await sleep(rand(300, 900));
+    }
+    await Promise.resolve(feed.next(page)).catch(() => {});
+    onTick({ watched, liked, left: Math.max(0, end - Date.now()) });
+  }
+  return { watched, liked };
+}
+
+// ---------------------------------------------------------------------------
+// Posting
 // ---------------------------------------------------------------------------
 
 async function runPost(post) {
@@ -167,6 +202,25 @@ async function runPost(post) {
             emit(post.user_id, 'changed', { kind: 'account', id: account.id });
             log(`Found the account's handle: ${handle}.`);
           }
+        }
+
+        // Warm-up: watch the feed for a few minutes first. A dry run skips it, and a
+        // retry does not repeat one that finished in the last half hour.
+        const warmedAt = post.warmup_done_at ? new Date(post.warmup_done_at).getTime() : 0;
+        if (post.warmup_minutes > 0 && platform.feed && !post.dry_run && Date.now() - warmedAt > 30 * 60e3) {
+          log(`Warming up on the ${platform.feed.name} for ${post.warmup_minutes} min.`);
+          progress(`Warming up on the ${platform.feed.name}`);
+          const done = await browseFeed(page, platform, { minutes: post.warmup_minutes, maxLikes: post.warmup_likes },
+            ({ watched, liked, left }) => {
+              run('UPDATE posts SET warmup_watched = ?, warmup_liked = ? WHERE id = ?', watched, liked, post.id);
+              progress(`Warming up on the ${platform.feed.name}: ${watched} watched${liked ? `, ${liked} liked` : ''}, ${Math.ceil(left / 60e3)} min left`);
+            },
+            () => state.cancel || session.closed);
+          if (state.cancel) throw new Canceled();
+          run('UPDATE posts SET warmup_watched = ?, warmup_liked = ?, warmup_done_at = ? WHERE id = ?', done.watched, done.liked, now(), post.id);
+          log(`Warm-up done: watched ${done.watched}, liked ${done.liked}.`);
+        } else if (post.warmup_minutes > 0 && platform.feed && post.dry_run) {
+          log('Dry run: the warm-up is skipped. It runs when the post goes out for real.');
         }
 
         progress('Opening the upload page');
@@ -334,6 +388,12 @@ export async function refreshMetrics(postIds) {
       }
     }).catch((err) => console.error(`[metrics account ${accountId}]`, err.message))
       .finally(() => group.forEach((p) => refreshing.delete(p.id)))));
+
+  // Fresh numbers, fresh suggestions (worked out from the numbers; no model is asked here).
+  for (const projectId of new Set(posts.map((p) => p.project_id))) {
+    await refreshSuggestions(projectId).catch((err) => console.error(`[suggestions ${projectId}]`, err.message));
+    emit(ownerOfProject(projectId), 'changed', { kind: 'metrics', id: 0 });
+  }
 }
 
 export const METRICS_INTERVALS = [0, 1, 12, 24];
@@ -356,8 +416,17 @@ export function collectMetrics(userId, projectId = null) {
   if (!projectId) run('UPDATE users SET metrics_ran_at = ? WHERE id = ?', now(), userId);
   emit(userId, 'changed', { kind: 'metrics', id: 0 });
   refreshMetrics(ids).catch((err) => console.error('[metrics]', err.message))
+    // The same job then works out what to post next from the fresh numbers.
+    .then(() => suggestFor(userId, projectId))
     .finally(() => emit(userId, 'changed', { kind: 'metrics', id: 0 }));
   return ids.length;
+}
+
+async function suggestFor(userId, projectId = null) {
+  const projects = projectId ? [{ id: projectId }] : all('SELECT id FROM projects WHERE user_id = ?', userId);
+  for (const p of projects) {
+    await refreshSuggestions(p.id, { ai: true }).catch((err) => console.error(`[suggestions ${p.id}]`, err.message));
+  }
 }
 
 /** Runs each person's analytics on the schedule they chose (never, or every 1, 12 or 24 hours). */

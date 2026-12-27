@@ -9,6 +9,7 @@ import * as llm from './llm.js';
 import { platforms } from './platforms/index.js';
 import { normalizeStoryboard, normalizeStyle, renderVideo, ANIMATIONS, FONTS, FORMATS } from './studio/render.js';
 import { addVideo, createCampaign, planCampaign, KIND_NAMES, slugify, videoFolder } from './library.js';
+import { currentSuggestions } from './insights.js';
 
 // The assistant on the Home page: a chat that works inside one project. It can
 // make videos (saved in the project's video folder and added to its library)
@@ -64,7 +65,7 @@ export const TOOLS = [
   },
   {
     name: 'create_video',
-    description: 'Make a short video from a storyboard of text scenes and save it as an MP4 in the project\'s video folder. It is added to the library and can then be posted with start_upload. Rendering takes roughly as long as the video itself.',
+    description: 'Make a short video from a storyboard of text scenes and save it as an MP4 in the project\'s video folder. It is added to the library and can then be posted with start_campaign. Rendering takes roughly as long as the video itself.',
     input_schema: {
       type: 'object',
       properties: {
@@ -107,6 +108,7 @@ export const TOOLS = [
         pictureAt: { type: 'number', description: 'For a picture: the second of the video the picture is taken from.' },
         accountIds: { type: 'array', items: { type: 'integer' }, description: 'Leave out to send to every connected account in the project that takes this format.' },
         name: { type: 'string', description: 'A short name for the campaign. Leave out to use the title.' },
+        warmupMinutes: { type: 'number', description: 'Optional feed warm-up: watch the Reels, For You or Shorts feed on each account that has one for this many minutes (1 to 15) before its post goes out, liking a few clips. Only when the person asks for a warm-up.' },
         dryRun: { type: 'boolean' },
         scheduledAt: { type: 'string', description: 'ISO 8601 time to start at. Leave out to start now.' },
       },
@@ -120,7 +122,7 @@ export const TOOLS = [
   },
   {
     name: 'get_analytics',
-    description: 'Read the latest views, likes, comments and shares for this project\'s published posts, in total, by platform and by campaign.',
+    description: 'Read the latest views, likes, comments and shares for this project\'s published posts, in total, by platform and by campaign, with suggestions worked out from those numbers for what to post next.',
     input_schema: { type: 'object', properties: {} },
   },
 ];
@@ -401,7 +403,7 @@ const savedStyle = (project) => {
 const int = (v, fallback, min, max) => Math.max(min, Math.min(max, Number.isFinite(Number(v)) ? Math.round(Number(v)) : fallback));
 const accountLine = (a) => ({
   id: a.id, platform: platforms[a.platform]?.name || a.platform, name: a.label, handle: a.handle || null,
-  connected: a.status === 'connected', takes: (platforms[a.platform]?.kinds || ['video']).map((k) => (k === 'image' ? 'picture' : k)),
+  connected: a.status === 'connected', takes: (platforms[a.platform]?.kinds || ['video']).map((k) => (k === 'image' ? 'picture' : k)), canWarmUp: !!platforms[a.platform]?.feed,
 });
 
 const TOOL_RUNNERS = {
@@ -501,7 +503,7 @@ const TOOL_RUNNERS = {
     };
   },
 
-  get_analytics(chat) {
+  async get_analytics(chat) {
     const rows = all(
       `SELECT x.platform, c.id AS campaign_id, c.name AS title, m.views, m.likes, m.comments, m.shares
        FROM posts x JOIN campaigns c ON c.id = x.campaign_id
@@ -520,6 +522,7 @@ const TOOL_RUNNERS = {
       totals: tally(rows),
       byPlatform: group('platform', (r) => platforms[r.platform]?.name || r.platform),
       byCampaign: group('campaign_id', (r) => r.title).sort((a, b) => b.views - a.views).slice(0, 30),
+      suggestions: (await currentSuggestions(chat.project_id))?.items || [],
       note: rows.length ? undefined : 'Nothing has been published from this project yet.',
     };
   },
@@ -530,6 +533,7 @@ const campaignInput = (i) => ({
   name: i.name, videoId: i.videoId, title: i.title, description: i.description, hashtags: i.hashtags, pictureAt: i.pictureAt,
   kind: { video: 'video', picture: 'image', image: 'image', text: 'text' }[i.format],
   accountIds: i.accountIds, allConnected: !i.accountIds?.length, dryRun: i.dryRun === true, scheduledAt: i.scheduledAt,
+  warmupMinutes: i.warmupMinutes,
 });
 
 // --- what the page shows ------------------------------------------------------------
@@ -546,6 +550,7 @@ function approvalSummary(chat, call) {
         ...(plan.video ? [`Video: ${plan.video.title || plan.video.original_name}`] : []),
         `Where: ${plan.posts.map((p) => `${platforms[p.account.platform].name} (${p.account.label})${kinds.length > 1 ? `, ${KIND_NAMES[p.kind]}` : ''}`).join('; ')}`,
         `Text: ${(plan.posts[0].caption || plan.posts[0].title).replace(/\s+/g, ' ').slice(0, 160)}`,
+        ...(plan.posts.some((p) => p.warmupMinutes) ? [`Warm-up first: ${plan.posts.find((p) => p.warmupMinutes).warmupMinutes} min on the feed of ${plan.posts.filter((p) => p.warmupMinutes).map((p) => platforms[p.account.platform].name).join(', ')}`] : []),
         plan.scheduledAt ? `Starts ${new Date(plan.scheduledAt).toLocaleString()}` : 'Starts as soon as you approve',
       ],
       warning: plan.posts.some((p) => p.account.status !== 'connected') ? 'Some of these accounts are not connected; their posts will stop at "Signed out".' : null,

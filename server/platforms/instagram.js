@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, parseCount, profileLinks, newPostLink } from './util.js';
+import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport } from './util.js';
 
 export default {
   id: 'instagram',
@@ -11,6 +11,13 @@ export default {
   limits: { caption: 2200 },
   usesTitle: false,
   kinds: ['video', 'image'],
+  // The short-video feed watched during a warm-up.
+  feed: {
+    name: 'Reels feed',
+    url: 'https://www.instagram.com/reels/',
+    next: (page) => page.keyboard.press('ArrowDown'),
+    like: (page) => clickInViewport(page, 'svg[aria-label="Like"]'),
+  },
   notes: 'Videos are shared as Reels. Pictures taller than 4:5 are cropped to 4:5 by Instagram.',
 
   async detectHandle(page) {

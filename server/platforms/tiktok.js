@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, profileLinks, newPostLink } from './util.js';
+import { parseCount, profileLinks, newPostLink, clickInViewport } from './util.js';
 
 export default {
   id: 'tiktok',
@@ -10,6 +10,18 @@ export default {
   sessionCookies: ['sessionid'],
   limits: { caption: 2200 },
   kinds: ['video'],
+  // The short-video feed watched during a warm-up.
+  feed: {
+    name: 'For You feed',
+    url: 'https://www.tiktok.com/foryou',
+    next: (page) => page.keyboard.press('ArrowDown'),
+    // The heart beside the clip; "L" is TikTok's own shortcut for the same thing.
+    like: async (page) => {
+      if (await clickInViewport(page, '[data-e2e="like-icon"][aria-pressed="false"], [data-e2e="browse-like-icon"][aria-pressed="false"]')) return true;
+      await page.keyboard.press('l');
+      return true;
+    },
+  },
   usesTitle: false,
 
   async detectHandle(page) {

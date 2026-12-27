@@ -16,6 +16,7 @@ import * as worker from './worker.js';
 import * as llm from './llm.js';
 import * as assistant from './assistant.js';
 import { addVideo, createCampaign, defaultPictureAt, expandHome, videoFolderPath } from './library.js';
+import { currentSuggestions } from './insights.js';
 
 export const api = express.Router();
 api.use(requireUser);
@@ -374,6 +375,7 @@ api.post('/projects/:projectId/campaigns', async (req, res) => {
   const out = await createCampaign(p, {
     name: b.name, videoId: b.videoId, title: b.title, description: b.description, hashtags: b.hashtags, pictureAt: b.pictureAt,
     targets: b.targets, accountIds: b.accountIds, kind: b.kind, dryRun: b.dryRun, scheduledAt: b.scheduledAt,
+    warmupMinutes: b.warmupMinutes, warmupLikes: b.warmupLikes,
   });
   res.json({ campaignId: out.campaignId, postIds: out.postIds });
 });
@@ -454,17 +456,21 @@ api.post('/posts/:id/cancel', async (req, res) => {
   res.json({ ok: true });
 });
 
-// Lets a person settle an "unconfirmed" post, or paste a link that could not be read back.
+// Lets a person settle a post themself: say an "unconfirmed" one went out or not,
+// mark one they posted by hand as published, or paste the link so its numbers are tracked.
 api.patch('/posts/:id', (req, res) => {
   const x = post(req);
   if (['queued', 'uploading'].includes(x.status)) throw bad('Wait for this post to finish first.');
   const url = req.body.postUrl === undefined ? x.post_url : str(req.body.postUrl, 600) || null;
   if (url && !/^https?:\/\//i.test(url)) throw bad('Enter the full link, starting with https://');
   let status = x.status;
-  if (req.body.status === 'published' && ['unconfirmed', 'failed', 'canceled'].includes(x.status)) status = 'published';
+  if (req.body.status === 'published' && ['unconfirmed', 'failed', 'canceled', 'needs_login', 'dry_run_ok'].includes(x.status)) status = 'published';
   if (req.body.status === 'failed' && x.status === 'unconfirmed') status = 'failed';
-  run('UPDATE posts SET post_url = ?, status = ?, finished_at = COALESCE(finished_at, ?), error = CASE WHEN ? = \'published\' THEN NULL ELSE error END WHERE id = ?',
-    url, status, now(), status, x.id);
+  const byHand = status === 'published' && x.status !== 'published';
+  run(`UPDATE posts SET post_url = ?, status = ?, dry_run = CASE WHEN ? THEN 0 ELSE dry_run END,
+      finished_at = CASE WHEN ? THEN ? ELSE COALESCE(finished_at, ?) END, error = CASE WHEN ? = 'published' THEN NULL ELSE error END WHERE id = ?`,
+    url, status, byHand ? 1 : 0, byHand ? 1 : 0, now(), now(), status, x.id);
+  if (byHand) run('INSERT INTO post_logs (post_id, level, message) VALUES (?, ?, ?)', x.id, 'info', url ? `Marked as published by hand: ${url}` : 'Marked as published by hand, without a link.');
   emit(req.user.id, 'changed', { kind: 'post', id: x.id });
   res.json({ ok: true });
 });
@@ -497,7 +503,7 @@ api.post('/projects/:projectId/metrics', (req, res) => {
 
 // --- analytics ------------------------------------------------------------------
 
-api.get('/projects/:projectId/analytics', (req, res) => {
+api.get('/projects/:projectId/analytics', async (req, res) => {
   const p = project(req);
   const posts = all(`${POST_SELECT} WHERE x.project_id = ? AND x.status = 'published' ORDER BY x.finished_at DESC`, p.id);
 
@@ -526,7 +532,10 @@ api.get('/projects/:projectId/analytics', (req, res) => {
     else timeline.push(point);
   }
 
-  res.json({ totals: totals(posts), byPlatform, campaigns, timeline: timeline.slice(-90), schedule: worker.metricsSchedule(req.user.id) });
+  res.json({
+    totals: totals(posts), byPlatform, campaigns, timeline: timeline.slice(-90), schedule: worker.metricsSchedule(req.user.id),
+    suggestions: await currentSuggestions(p.id),
+  });
 });
 
 // How often analytics are collected on their own: every 1, 12 or 24 hours, or 0 for never.
@@ -538,6 +547,13 @@ api.put('/settings/analytics', (req, res) => {
 });
 
 // --- settings -------------------------------------------------------------------
+
+// Stops ReelPilot on this computer. It is started again from the desktop icon or "npm start".
+api.post('/shutdown', (req, res) => {
+  res.json({ ok: true });
+  setTimeout(() => process.kill(process.pid, 'SIGTERM'), 300);
+});
+
 
 api.get('/settings', (req, res) => {
   res.json({

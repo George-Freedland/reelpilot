@@ -182,6 +182,32 @@ try {
   });
   step('analytics list campaigns with their posts; the schedule can be changed, turned off or run by hand');
 
+  // --- suggestions come with the numbers ---------------------------------------------------
+  const ideas = await waitFor('suggestions that name the best campaign', async () => {
+    const { suggestions } = await call('GET', `/api/projects/${project.id}/analytics`);
+    return suggestions.items.some((i) => /Make another like/.test(i.title)) && suggestions;
+  }, 20000);
+  assert.ok(ideas.items.length >= 1, 'the analytics run leaves suggestions');
+  assert.ok(ideas.items.every((i) => i.title && i.detail));
+  assert.deepEqual(ideas.aiItems, [], 'no model is asked while AI assist is off');
+  step(`suggestions are worked out after the analytics run (${ideas.items.length}, first: "${ideas.items[0].title}")`);
+
+  // --- warm-up before a post -------------------------------------------------------------------
+  const warm = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    name: 'Warm first', videoId: first.id, warmupMinutes: 0.05, warmupLikes: 2, targets: [{ accountId: account.id, kind: 'video', warmup: true }],
+  });
+  const warmPost = await finished(warm.postIds[0]);
+  assert.equal(warmPost.status, 'published', warmPost.error);
+  assert.ok(warmPost.warmup_watched > 0 && warmPost.warmup_done_at, 'the feed was watched first');
+  assert.ok(warmPost.warmup_liked <= 2, 'likes stay under the limit');
+  const warmLogs = (await call('GET', `/api/posts/${warmPost.id}`)).logs.map((l) => l.message);
+  assert.ok(warmLogs.findIndex((m) => /Warm-up done/.test(m)) < warmLogs.findIndex((m) => /Published/.test(m)), 'warm-up comes before the post');
+  const cold = await call('POST', `/api/projects/${project.id}/campaigns`, {
+    videoId: first.id, warmupMinutes: 0.05, targets: [{ accountId: account.id, kind: 'video', warmup: false }],
+  });
+  assert.equal((await finished(cold.postIds[0])).warmup_minutes, 0, 'an account left unticked is not warmed up');
+  step(`a campaign can warm up on the feed before posting (${warmPost.warmup_watched} clips watched, ${warmPost.warmup_liked} liked)`);
+
   // --- dry run -----------------------------------------------------------------------
   const dry = await call('POST', `/api/projects/${project.id}/campaigns`, { videoId: first.id, accountIds: [account.id], dryRun: true });
   const dryPost = await waitFor('the dry run', async () => {
@@ -284,6 +310,15 @@ try {
   });
   assert.equal(signedOut.status, 'needs_login');
   step('a signed-out account is reported as "needs login", not as a failure');
+
+  // --- a post that did not go out can be finished by hand -----------------------------------
+  await assert.rejects(call('PATCH', `/api/posts/${dryPost.id}`, { status: 'published', postUrl: 'not a link' }), /full link/);
+  await call('PATCH', `/api/posts/${dryPost.id}`, { status: 'published', postUrl: 'https://example.com/posted-by-hand' });
+  const byHand = (await call('GET', `/api/posts/${dryPost.id}`)).post;
+  assert.equal(byHand.status, 'published');
+  assert.equal(byHand.post_url, 'https://example.com/posted-by-hand');
+  assert.equal(byHand.error, null);
+  step('a post that did not go out can be marked as posted by hand, with its link');
 
   // --- isolation and sign-out --------------------------------------------------------------
   const mine = cookie;

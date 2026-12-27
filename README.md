@@ -1,163 +1,190 @@
 # ReelPilot
 
-Run a campaign once and it goes out to Instagram, TikTok, YouTube, X and LinkedIn, then every post is tracked. A campaign is usually a short video, and can also be a picture taken from the video or text only. ReelPilot runs on your own machine and posts through your own signed-in browser, so it needs no platform API keys.
+Post a video, a picture or a text update to all your social accounts in one go, then see how every post does.
 
-Everything is a tree: **project → campaigns → posts**.
+You start a **campaign** once and ReelPilot sends it to Instagram, TikTok, YouTube, X and LinkedIn for you. It runs on your own computer and posts through your own signed-in browser, so there are no platform API keys to apply for and your passwords never leave your machine.
 
-- **Projects** keep each brand's accounts, videos and campaigns apart (for example "SeedHub" and "Moonshine Valley"). You work in one project at a time, picked at the top of the page. Someone managing several brands or clients makes one project for each.
-- **Accounts** belong to a project and each get their own Chrome profile, so every account of every project stays signed in at the same time. You sign in once in a real Chrome window; ReelPilot never sees or stores a password.
-- **Campaigns** are one thing to say, sent to the accounts you pick. Each account gets one post, and each post can go out as the video, a picture or text only, depending on what the platform takes.
-- **Posts** sit under their campaign with live status, a step log, and a screenshot whenever something stops.
-- **Analytics** are read back from each post's own page every hour, every 12 hours or every 24 hours, or only when you press **Collect now**. Numbers are shown per campaign, with each post underneath.
-- **An assistant on Home** makes videos for the current project from a description and can start campaigns on that project's accounts once you approve them. It runs on your own API key and is optional.
-- **AI is optional and sparing.** Posting is scripted and costs no tokens. Outside the assistant, a model is only asked when a scripted step cannot be found, and the fix is remembered. You bring your own keys, as many as you like, and pick the model for each.
-- **Multi-user.** Anyone using this install signs up with an email and password, and sees only their own projects.
+**[Watch the 3-minute walkthrough](public/walkthrough.mp4)** (press "View raw" to download it if it does not play in the browser). The same video is inside the app: click your initial at the top right → **Walkthrough**.
 
-It is local only for now: the server listens on `127.0.0.1` and nothing is hosted.
+![The Campaigns page: each campaign with one post per account](docs/screenshots/campaigns.png)
 
-## Quick start
+## What it does
 
-You need Node 20 or newer and Google Chrome. `ffmpeg` is needed for picture posts and for the assistant to make videos, and is otherwise optional (thumbnails, duration and frame size).
+- **Projects.** One project for each brand or client. Each has its own accounts, videos, campaigns and numbers.
+- **Accounts.** Connect as many accounts as you manage. Each one stays signed in, in its own Chrome profile. You sign in yourself, once, in a normal Chrome window.
+- **Campaigns.** One thing to say, sent to the accounts you pick. Each account gets one post, as a **video**, a **picture** taken from the video, or **text only**.
+- **Warm-up (optional).** Before an account posts, ReelPilot can watch that account's feed for a few minutes and like a few clips, the way you would before posting.
+- **Live status.** Every post shows where it is. If one fails, the rest still go out; you retry that one, or post it yourself and paste the link.
+- **Analytics.** Views, likes, comments and shares are read from each post every hour, every 12 or 24 hours, or when you press a button.
+- **Suggestions.** After each analytics run ReelPilot tells you what your own numbers say to post next.
+- **Assistant (optional).** A chat on the Home page that makes simple videos and starts campaigns for you. It needs your own Anthropic API key.
+
+## 1. What you need
+
+| | |
+| --- | --- |
+| **Node.js 20 or newer** | Free, from [nodejs.org](https://nodejs.org) (take the LTS version). |
+| **Google Chrome** | The normal Chrome you already have. |
+| **ffmpeg** (optional) | Needed for picture posts, thumbnails and the assistant's videos. On a Mac: `brew install ffmpeg`. |
+
+ReelPilot was built and tested on a Mac. Windows and Linux should work but have not been tested yet.
+
+## 2. Get it and start it
+
+**Get the code.** Either press the green **Code** button on GitHub → **Download ZIP** and unzip it, or:
 
 ```bash
-git clone <this repo> reelpilot
-cd reelpilot
-npm install
-npm start
+git clone https://github.com/George-Freedland/reelpilot.git
 ```
 
-Open http://127.0.0.1:4747 and:
+**Start it.** Pick one:
 
-1. Create your user, then a project for each brand you post for.
-2. **Accounts**: under the project, add an account per platform and press **Connect**. A Chrome window opens on that platform's sign-in page. Sign in as you normally would (two-factor codes included). The window closes by itself once you are in.
-3. **Videos**: add videos, or import a folder or a single video file by its path (see [Captions](#captions)). Skip this step for text-only posts.
-4. **Campaigns → New campaign**: pick a video or **Text only**, check the title, text and hashtags, then choose the accounts. Every connected account is ticked already, and each has its own format: Video, Picture or Text only. Tick **Dry run** the first time: it performs every step on the real site and stops before the final post button. Open the post to see a screenshot of the page at that point, which is what would have been posted. Then press **Post for real** on the campaign.
-5. **Campaigns** shows every campaign with its posts and their progress. **Analytics** fills in after posts are published; set how often numbers are collected at the top of that page.
+- **Mac:** double-click **`Start ReelPilot.command`** in the folder. The first time, macOS may say it is from an unidentified developer: right-click the file → **Open** → **Open**.
+- **Windows:** double-click **`Start ReelPilot.bat`**.
+- **Any system, in a terminal:**
 
-On YouTube a dry run leaves a private draft in YouTube Studio, because Studio saves the upload as soon as it starts; delete it there when you are done.
+  ```bash
+  cd reelpilot
+  npm install
+  npm start
+  ```
 
-### Setting it up for someone else
+The first start installs what ReelPilot needs (a minute or two). Then it opens **http://127.0.0.1:4747** in your browser. Keep the window that started it open while you use ReelPilot.
 
-Each person runs their own copy on their own computer, with their own sign-ins. Nothing in `data/` is shared or sent anywhere, so a copy of the code carries no accounts, videos or history. Give them access to the repository (or a zip of it without the `data/` and `node_modules/` folders) and the steps above. ReelPilot has to be running, on a computer that is awake, for scheduled campaigns and scheduled analytics to happen.
+**A desktop icon (optional).** Run this once in the folder and a ReelPilot icon appears on your Desktop. Clicking it starts ReelPilot in the background and opens it; stop it again under **Settings → Stop ReelPilot**.
 
-To try everything without touching a real account, add an account on the built-in **Sandbox** platform. It is a pretend social network served by ReelPilot itself.
+```bash
+npm run desktop-icon
+```
 
-## How posting works
+**Updating later.** Download the ZIP again (keep your `data` folder), or run `git pull` and then `npm install` in the folder.
 
-Each platform has a small script in [`server/platforms/`](server/platforms) that walks the site's own screens: open the composer, attach the video or picture if there is one, fill in the text, wait for the upload, press post, read back the link. Every step has a plain-English goal and a list of selectors to try, handled by [`server/browser/flow.js`](server/browser/flow.js).
+## 3. First steps
 
-ReelPilot starts a normal Chrome for the account's profile folder (`data/profiles/<account id>`) and drives it over the DevTools protocol. Posting shows the window so you can watch or step in; analytics reads run without one, except on X, which does not load for a hidden browser.
+1. **Create your user.** On the first screen choose **Create account**. This user exists only on your computer.
+2. **Create a project** for the brand you post for. Add more from the project menu at the top.
+3. **Accounts → Add account**, once per social account, then press **Connect**. A Chrome window opens on that site's sign-in page. Sign in as you normally do, including any two-factor code. The window closes by itself when you are in.
+4. **Videos → Add videos**, or import a folder. Give each a title, text and hashtags (see [Captions](#captions)). Skip this for text-only posts.
+5. **Campaigns → New campaign.**
+   - Pick a video, or **Text only**.
+   - Check the title, text and hashtags.
+   - Tick the accounts. For each one choose **Video**, **Picture** or **Text only**, and tick **Warm up first** if you want it.
+   - Tick **Dry run** the first time: ReelPilot does every step on the real site and stops before the final post button. Open the post afterwards to see a screenshot of what would have gone out, then press **Post for real**.
+6. **Campaigns** shows every campaign with its posts and their progress.
+7. **Analytics** fills in once posts are published. Choose how often numbers are collected at the top of that page.
 
-| Platform | Video | Picture | Text only | Analytics read from the post |
-| --- | --- | --- | --- | --- |
-| Instagram | Reel | Photo post | no | views, likes, comments |
-| TikTok | Video | no | no | views, likes, comments, shares, saves |
-| YouTube | Video (vertical clips up to 3 min become Shorts) | no | no | views, likes, comments |
-| X | Post with video | Post with picture | Post (280 characters) | views, likes, replies, reposts, bookmarks |
-| LinkedIn | Feed post with video | Feed post with photo | Feed post | impressions, reactions, comments, reposts |
-| Sandbox | Local test post | yes | yes | views, likes, comments, shares |
+To try all of this without touching a real account, add an account on the **Sandbox** platform. It is a pretend social network built into ReelPilot.
 
-A **picture** is one frame of the campaign's video. You choose the moment (in seconds) when starting the campaign and see a preview. Instagram crops pictures taller than 4:5.
+![The new campaign form: a format and a warm-up choice per account](docs/screenshots/new-campaign.png)
 
-**Status of the platform scripts.** The engine, campaigns in all three formats, analytics and the dashboard are covered by an end-to-end test against the Sandbox in real Chrome. On the real sites:
+## Campaigns and formats
 
-| Platform | Checked so far |
-| --- | --- |
-| Instagram | Video published; picture checked by dry run |
-| X | Video published; picture and text only checked by dry run |
-| YouTube | Video published |
-| TikTok | Runs to the end, but TikTok accepted the test post and never showed it on the account, so it ended as "Check needed". Treat TikTok as unproven. |
-| LinkedIn | Written from how the site is built; not yet run on the real site in any format |
+Everything is a tree: **project → campaigns → posts**. A campaign has one post per account, and each post has its own format.
 
-Sites change their pages often, so run a **dry run** per platform and format first. When a step cannot be found the post stops with a screenshot and the name of the step; fix the selector list in that platform's file, or turn on AI assist and let it find the element.
+| Platform | Video | Picture | Text only | Warm-up feed | Numbers read back |
+| --- | --- | --- | --- | --- | --- |
+| Instagram | Reel | Photo post | no | Reels | views, likes, comments |
+| TikTok | Video | no | no | For You | views, likes, comments, shares, saves |
+| YouTube | Video (vertical clips up to 3 min become Shorts) | no | no | Shorts | views, likes, comments |
+| X | Post with video | Post with picture | Post (280 characters) | none | views, likes, replies, reposts, bookmarks |
+| LinkedIn | Feed post with video | Feed post with photo | Feed post | none | impressions, reactions, comments, reposts |
+| Sandbox | Local test post | yes | yes | test feed | views, likes, comments, shares |
 
-### What a post's status means
+- A **picture** is one frame of the campaign's video. You choose the moment, in seconds, and see a preview. Instagram crops pictures taller than 4:5.
+- A campaign can be **scheduled**. ReelPilot has to be running, on a computer that is awake, at that time.
+- On YouTube a dry run leaves a private draft in YouTube Studio, because Studio saves the upload as soon as it starts. Delete it there when you are done.
 
-| Status | Meaning |
-| --- | --- |
-| Queued / Scheduled | Waiting for its turn or its time. ReelPilot must be running at a scheduled time. |
-| Posting | A browser is working on it. |
-| Published | The platform confirmed the post. If the link could not be read back, paste it in the post's details to get analytics. |
-| Dry run OK | Every step worked and it stopped before the post button. Press **Post for real** to publish. |
-| Check needed | The post button was clicked but the post is not showing on the account, so it may or may not be live. Look at the account, then mark it. ReelPilot never retries these on its own, to avoid posting twice. TikTok can accept a post and then hold it, for a review for example; the post's details then carry the link TikTok gave it. |
-| Signed out | The account's sign-in expired. Connect it again and retry. |
-| Failed | A step could not be completed before posting. Nothing was published. Retry is safe. |
+### Warm-up
+
+Tick **Warm up first** on any account whose platform has a feed, and set the length (1 to 15 minutes). Before that account's post goes out, ReelPilot opens its Reels, For You or Shorts feed in the account's own window, stays on each clip for a few seconds, and moves on. With **Like a few clips** ticked it likes up to 3 along the way. It never comments, follows or messages. A dry run skips the warm-up, and a retry within half an hour does not repeat it.
+
+This is automated activity on your account. Every platform's terms restrict that, and accounts can be limited for it. Keep warm-ups short, and decide for yourself whether to use them.
+
+### When a post does not go out
+
+A campaign keeps going when one post fails. Each post ends in one of these states:
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| Queued / Scheduled | Waiting for its turn or its time. | Nothing. |
+| Posting | A browser is working on it, or warming up first. | Nothing. Press **Cancel** to stop it. |
+| Published | The platform confirmed the post. | If no link was read back, paste it in the post's details to get its numbers. |
+| Dry run OK | Every step worked and it stopped before the post button. | **Post for real**. |
+| Failed | A step could not be completed before posting. Nothing was published. | **Retry** sends just that one again. Or post it yourself and press **Posted by hand** to paste the link. |
+| Signed out | The account's sign-in expired. | Connect the account again, then **Retry**. |
+| Check needed | The post button was clicked but the post could not be confirmed, so it may or may not be live. | Look at the account, then say whether it went out. ReelPilot never retries these by itself, so nothing is posted twice. |
+
+A post you finish by hand counts like any other: once it has a link, its numbers are collected with the rest. Every post keeps a step-by-step log and a screenshot of where it stopped.
+
+## Analytics and suggestions
+
+![Analytics: the schedule, suggestions and totals](docs/screenshots/analytics.png)
+
+**Analytics → Collect automatically** sets how often ReelPilot opens each published post and reads its numbers: **every hour**, **every 12 hours** (the default), **every 24 hours**, or **Off**. **Collect now** reads the current project straight away, and each campaign has its own **Collect** button. A new post also gets a first reading a few minutes after it goes out. Numbers are shown in total, over time, per platform, and per campaign with each post underneath.
+
+Collection only happens while ReelPilot is running. Each reading opens the post's page with the account that posted it, so hourly collection on many posts means many page loads on those accounts; 12 or 24 hours is plenty for most uses.
+
+**What to post next.** The same job that collects the numbers then works out suggestions from them and shows them at the top of Analytics, for example:
+
+- which platform to lead with, and where viewers react the most;
+- which campaign to repeat, and what it had in common (format, length, hashtags);
+- whether videos, pictures or text do best, and whether shorter clips win;
+- which time of day works, and whether the warm-up is paying off;
+- a post that is still gaining views, an account you have not used yet, or a gap in posting.
+
+These come straight from your numbers and cost nothing. They say so when there is too little data to compare. With **AI assist** turned on in Settings, a model also writes a few ideas for the next campaign from the same numbers, at most twice a day per project, on your own API key.
 
 ## Captions
 
-Each video has a title, a description and hashtags, and a campaign starts with its video's text. Change it in the campaign form to say something else for that campaign; a text-only campaign has only what you type. [`server/captions.js`](server/captions.js) turns those into what each platform expects (YouTube gets title plus description; Instagram, TikTok and LinkedIn get hook, description and hashtags; X is fitted into 280 characters with the link kept). You can override a video's text per platform in **Videos → Edit text**; the overrides apply while a campaign uses the video's own text.
+Each video has a title, a description and hashtags, and a campaign starts with its video's text. Change it in the campaign form to say something else for that campaign; a text-only campaign has only what you type. ReelPilot shapes the text for each platform: YouTube gets the title and the description separately, Instagram, TikTok and LinkedIn get a hook, the text and the hashtags, and X is fitted into 280 characters with any link kept. You can write different text per platform under **Videos → Edit text**.
 
 **Import folder** adds every video in a folder without copying it, and picks up captions from:
 
-- a Markdown sheet in the folder, with a heading naming each file and `**Title:**`, `**Description:**`, `**Hashtags:**` under it (the format of `marketing/shorts/shorts.md`), or
+- a Markdown sheet in the folder, with a heading naming each file and `**Title:**`, `**Description:**`, `**Hashtags:**` under it, or
 - `clip.json` (`{"title", "description", "hashtags"}`) or `clip.txt` (first line is the title) next to `clip.mp4`.
 
-## API keys
+## The assistant and AI (optional)
 
-**Settings → API keys** holds your Anthropic API keys. Save as many as you like, each with a name and its own model, for example a careful one on Opus and a cheap one on Haiku. One is marked **In use** and is the default everywhere; on Home you can pick another key and model for a single message. Keys are encrypted on disk with a key that stays on this machine and are never shown again.
+ReelPilot posts and collects numbers without any AI. Three things use a model, and only if you add your own Anthropic API key under **Settings → API keys** (keys are encrypted on your disk and never shown again; save several and pick a model for each):
 
-If you save no key, ReelPilot uses credentials already on the machine (`ant auth login`, or `ANTHROPIC_API_KEY`; ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart).
+- **The assistant on Home.** A chat for the current project. Ask it to make a video ("a 20-second video on our winter menu, three points and a call to action"): it writes a storyboard of text scenes and ReelPilot renders an MP4 into the project's video folder. Ask it to post ("post it everywhere", "post this on X as text: ..."): a real campaign first shows an **Approve** card with the format, the text and the accounts, and nothing goes out until you approve. It can also read your campaigns, numbers and suggestions.
+- **AI assist** (off by default, **Settings**). When a step on a site cannot be found because the site changed, a model is shown a short list of the buttons on the page and picks the right one; the fix is remembered, so it costs nothing next time. It can also adapt a video's text per platform when you press **Adapt with AI**, read a post's numbers when the script cannot, and write the suggestions described above.
+- **Settings → Token usage** shows what each of these has cost.
 
-**Settings → Token usage** shows calls, tokens and estimated cost by purpose. The default model is Claude Opus 5.6; Sonnet 5.6 and Haiku 5.5 cost less and are in the list. Opus 5.6 is not available to organizations on zero data retention.
+Without a saved key ReelPilot uses credentials already on the machine, if any (`ant auth login`, or `ANTHROPIC_API_KEY`; ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart).
 
-## The assistant
+## Your data and privacy
 
-**Home** is a chat with an assistant for the project picked at the top of the page. Each chat belongs to that one project: it reads only that project's videos, accounts, campaigns and analytics, saves what it makes into that project, and posts only to that project's accounts. Switch project to work on another brand.
-
-What you can ask for:
-
-- **Make a video.** Describe it ("a 20-second video on why founders should try SeedHub, three points and a call to action"). The assistant writes a storyboard of text scenes and ReelPilot renders it to an MP4 (vertical by default, also square and landscape), up to 2 minutes. It is saved in the project's video folder with its storyboard beside it as `.json`, and added to **Videos** with a title, description and hashtags.
-- **Use your own pictures and music.** Files you put in the project's video folder can be used as scene images and as a soundtrack. Without music the video has a silent audio track, which platforms require.
-- **Keep a look.** Ask it to remember colours, a font and a brand line; later videos in the project use them.
-- **Start a campaign.** "Post it to every account", "post a picture from it on Instagram" or "post this on X as text: ..." starts the same kind of campaign as the New campaign page. A real campaign first shows an **Approve** card naming the format, the text and the accounts; nothing happens until you approve it, and declining posts nothing. A dry run needs no approval.
-- **Ask how things went.** It can read the campaigns and the analytics.
-
-The video folder is `data/generated/project-<id>` unless you set another under **Accounts → (project) → Settings**, for example a folder inside that project's own repository.
-
-Each reply costs tokens on the key and model shown under the message box. Making a video costs one model request for the storyboard; rendering runs on your machine and costs nothing.
-
-## AI assist while posting
-
-Off by default. Turn it on in **Settings**. It uses the key that is in use.
-
-Tokens are only spent on three small, single-shot requests:
-
-| When | What is sent | Then |
-| --- | --- | --- |
-| A scripted step cannot be found | The step's goal and a short list of the buttons and fields on the page (no screenshots) | The selector that worked is saved, so the same fix is free next time. At most 6 calls per post. |
-| You press **Adapt with AI** on a video | That video's title, description and hashtags | The per-platform text is saved for you to review and edit |
-| A post's numbers cannot be read by the script | The first 6,000 characters of the post page's text | The numbers are stored like any other reading |
-
-## Analytics schedule
-
-**Analytics → Collect automatically** sets how often ReelPilot opens each published post and reads its numbers: every hour, every 12 hours (the default), every 24 hours, or **Off**. The setting is per user and covers all of that user's projects. **Collect now** reads everything in the current project straight away, and each campaign has its own **Collect** button. A new post also gets a first reading a few minutes after it is published, unless the schedule is off.
-
-Reads only happen while ReelPilot is running. Each one opens the post's page with the account that posted it, so an hourly schedule on many posts means a lot of page loads on those accounts; 12 or 24 hours is plenty for most uses.
+- Everything lives in the `data/` folder next to the code: the database, one Chrome profile per account (which holds your sign-ins), your videos, pictures and screenshots. Nothing is uploaded anywhere except what you post.
+- Treat `data/` like a password vault: anyone who can read `data/profiles/` can use those sign-ins. Back the folder up to keep your history. Delete it to start over.
+- The server listens only on `127.0.0.1`, so other computers cannot reach it. ReelPilot users are stored with hashed passwords, and each sees only their own projects.
+- Each person runs their own copy with their own sign-ins. A copy of the code carries no accounts, videos or history.
 
 ## Command line
 
-For scripts and coding agents: one command starts campaigns, so an agent does not spend tokens driving a browser.
+For scripts and coding agents: one command starts campaigns.
 
 ```bash
 npx reelpilot login <token>        # create the token in Settings → API tokens
 npx reelpilot projects
-npx reelpilot upload --project seedhub --dir ~/Code/seedhub/marketing/shorts --platforms instagram,tiktok,youtube --dry-run --wait
-npx reelpilot upload --project seedhub clip.mp4 --as picture --platforms instagram,x
-npx reelpilot post --project seedhub --text "We just shipped investor matching." --hashtags "#startup"
-npx reelpilot status --project seedhub
-npx reelpilot analytics --project seedhub
+npx reelpilot upload --project "Corner Coffee" --dir ~/Videos/shorts --platforms instagram,tiktok,youtube --dry-run --wait
+npx reelpilot upload --project "Corner Coffee" clip.mp4 --as picture --platforms instagram,x
+npx reelpilot upload --project "Corner Coffee" clip.mp4 --warmup 3
+npx reelpilot post --project "Corner Coffee" --text "Open late on Fridays from this week." --hashtags "#coffee"
+npx reelpilot status --project "Corner Coffee"
+npx reelpilot analytics --project "Corner Coffee"
 ```
 
-`upload` starts one campaign per video and `post` starts a text-only campaign. Both go to every connected account in the project that takes the format, unless `--platforms` narrows it. Other flags: `--dry-run`, `--at <ISO time>`, `--wait` (print each result and exit non-zero if any post did not publish). The same HTTP API is in [`server/api.js`](server/api.js); send the token as `Authorization: Bearer rp_...`.
+`upload` starts one campaign per video and `post` starts a text-only campaign. Both go to every connected account in the project that takes the format, unless `--platforms` narrows it. Other flags: `--warmup <minutes>`, `--dry-run`, `--at <ISO time>`, `--wait` (print each result and exit non-zero if any post did not publish). The same HTTP API is in [`server/api.js`](server/api.js); send the token as `Authorization: Bearer rp_...`.
 
 ## Configuration
 
-Set these as environment variables before `npm start`.
+Set these as environment variables before starting.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `4747` | Port on `127.0.0.1` |
-| `REELPILOT_DATA` | `./data` | Database, browser profiles, uploaded media, screenshots |
+| `REELPILOT_DATA` | `./data` | Database, browser profiles, media, screenshots |
 | `CHROME_PATH` | auto-detected | Path to Chrome or another Chromium-based browser |
 | `REELPILOT_CONCURRENCY` | `2` | How many accounts may have a browser working at once |
 | `REELPILOT_SPACING` | `20` | Seconds to wait between two posts on the same account |
@@ -165,45 +192,55 @@ Set these as environment variables before `npm start`.
 | `REELPILOT_HEADLESS_METRICS` | `1` | `0` shows the browser while analytics are read |
 | `REELPILOT_SANDBOX` | `1` | `0` removes the Sandbox platform |
 
-## Your data
+## How it works, and what has been checked
 
-Everything lives in `data/` (git-ignored): `reelpilot.db` (SQLite), `profiles/` (one Chrome profile per account, which holds your platform sign-ins), `media/`, `generated/` (videos the assistant made, one folder per project), `pictures/` (the frame used by each picture campaign), `thumbs/`, `shots/` and `secret.key`. Treat `data/` like a password vault: anyone who can read `profiles/` can use those sign-ins. Back it up to keep your history; delete it to start over. Removing an account in the dashboard deletes its profile folder.
+Each platform has a small script in [`server/platforms/`](server/platforms) that walks the site's own screens: open the composer, attach the video or picture, fill in the text, wait for the upload, press post, read back the link. ReelPilot starts a normal Chrome for the account's profile folder and drives it. Posting shows the window so you can watch or step in; analytics are read without one, except on X.
 
-User passwords are stored as scrypt hashes. Sessions are HTTP-only cookies. The server refuses requests whose `Host` is not this machine.
+Sites change their pages often, so do a **dry run** per platform and format first. When a step cannot be found, the post stops with a screenshot and the name of the step.
 
-## Tests
+| Platform | Checked on the real site so far |
+| --- | --- |
+| Instagram | Video published; picture checked by dry run; Reels feed browsed for the warm-up |
+| X | Video published; picture and text only checked by dry run |
+| YouTube | Video published; Shorts feed browsed for the warm-up |
+| TikTok | Runs to the end, but TikTok accepted the test post and never showed it on the account, so it ended as "Check needed". Treat TikTok posting as unproven. For You feed browsed for the warm-up. |
+| LinkedIn | Written from how the site is built; not yet run on the real site in any format |
+
+"Browsed for the warm-up" means the feed opened and moved from clip to clip with the like button found; liking on the real sites has not been exercised yet. The engine, all three formats, the warm-up, analytics, suggestions and the dashboard are covered by an end-to-end test against the Sandbox in real Chrome.
 
 ```bash
-npm test            # captions, campaign planning, number parsing, caption sheets, encryption, storyboards
-npm run test:e2e    # full pipeline against the Sandbox in headless Chrome (needs ffmpeg)
+npm test            # captions, campaign planning, suggestions, number parsing, caption sheets, encryption, storyboards
+npm run test:e2e    # the whole pipeline against the Sandbox in headless Chrome (needs ffmpeg)
+node docs/make-walkthrough.mjs   # records the walkthrough video and the screenshots above, on made-up data
 ```
 
-The end-to-end run starts video, picture and text-only campaigns, changes the analytics schedule, and has the assistant make a video and post it after approval. Its model is replaced by a scripted stand-in (`test/standin-model.mjs`, loaded through `REELPILOT_AI_STANDIN`), so the tests need no API key and spend no tokens.
-
-## Project layout
+The tests replace the model with a scripted stand-in, so they need no API key and spend no tokens.
 
 ```
 server/
   index.js          HTTP server
   api.js            REST API (projects, accounts, videos, campaigns, posts, analytics, chats, settings)
   auth.js           users, sessions, API tokens, request guard
-  worker.js         the queue: connect, post, scheduled analytics reads
+  worker.js         the queue: connect, warm up, post, scheduled analytics
+  insights.js       suggestions worked out from a project's numbers
   browser/          Chrome launcher and the step runner
   platforms/        one file per platform, plus the Sandbox
   captions.js       per-platform text
-  llm.js            saved keys, models and the small AI-assist calls (Anthropic SDK)
+  llm.js            saved keys, models and the small AI calls (Anthropic SDK)
   assistant.js      the Home assistant: its tools, the approval step, the chat loop
   library.js        adding videos and starting campaigns (shared by the API and the assistant)
   studio/render.js  storyboard to MP4 (headless Chrome frames piped to ffmpeg)
   media.js          ffprobe, thumbnails, pictures from a video, caption sheets
   sandbox-site.js   the pretend social network
-public/             the dashboard (no build step)
+public/             the dashboard (no build step) and the walkthrough video
 bin/reelpilot.mjs   command line client
+bin/desktop-icon.mjs  makes the desktop icon
 ```
 
 ## Not built yet
 
-- Hosting: this is a single-machine app. Running it as a hosted service needs a different way to hold browser sessions.
-- Your own photos (pictures come from a video frame), carousels, YouTube thumbnails and playlists, TikTok and Instagram cover selection, per-post privacy settings.
+- Hosting: this is a single-computer app. Running it as a hosted service needs a different way to hold browser sessions.
+- Installers: there is no packaged Mac or Windows app yet; you start it from the folder.
+- Your own photos (pictures come from a video frame), carousels, YouTube thumbnails and playlists, cover selection, per-post privacy settings.
 - Providers other than Anthropic for the assistant and AI assist.
 - Videos beyond animated text, pictures and music: no screen recordings, voice-over or stock footage yet.

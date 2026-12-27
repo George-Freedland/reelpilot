@@ -75,7 +75,7 @@ export function planCampaign(project, input) {
     || raise(bad(`Account ${id} is not in the project "${project.name}".`));
   let targets;
   if (input.targets?.length) {
-    targets = input.targets.map((t) => ({ account: accountOf(t.accountId), kind: ['video', 'image', 'text'].includes(t.kind) ? t.kind : fallback }));
+    targets = input.targets.map((t) => ({ account: accountOf(t.accountId), kind: ['video', 'image', 'text'].includes(t.kind) ? t.kind : fallback, warmup: t.warmup }));
   } else if (input.accountIds?.length) {
     targets = [...new Set(input.accountIds.map(Number))].map((id) => ({ account: accountOf(id), kind: fallback }));
   } else if (input.allConnected) {
@@ -104,6 +104,17 @@ export function planCampaign(project, input) {
       : defaultPictureAt(video);
   }
 
+  // Warm-up: watch the account's feed for a few minutes before its post goes out.
+  // With targets, each account says for itself; otherwise every account with a feed gets one.
+  const asked = Number(input.warmupMinutes);
+  const warmupMinutes = Number.isFinite(asked) && asked > 0 ? Math.min(asked, worker.WARMUP_LIMITS.minutes) : 0;
+  const warmupLikes = input.warmupLikes === false || input.warmupLikes === 0 ? 0
+    : Math.max(0, Math.min(Number.isFinite(Number(input.warmupLikes)) && input.warmupLikes !== true && input.warmupLikes != null ? Math.round(Number(input.warmupLikes)) : 3, worker.WARMUP_LIMITS.likes));
+  for (const t of targets) {
+    const wants = t.warmup === undefined || t.warmup === null ? !input.targets?.length : !!t.warmup;
+    t.warmupMinutes = warmupMinutes && wants && platforms[t.account.platform].feed ? warmupMinutes : 0;
+  }
+
   const dryRun = input.dryRun ? 1 : 0;
   let scheduledAt = null;
   if (input.scheduledAt) {
@@ -115,14 +126,14 @@ export function planCampaign(project, input) {
   const name = str(input.name, 100) || text.title.slice(0, 100) || prettyName(video?.original_name || '') || firstWords.slice(0, 100) || 'Campaign';
   // Text written for one platform on the video still applies while the campaign uses the video's own text.
   const source = { ...text, original_name: video?.original_name, overrides: sameAsVideo ? video.overrides : '{}' };
-  const posts = targets.map(({ account, kind }) => ({ account, kind, ...compose(account.platform, source) }));
-  return { video, text, targets, posts, pictureAt, dryRun, scheduledAt, name };
+  const posts = targets.map(({ account, kind, warmupMinutes: minutes }) => ({ account, kind, warmupMinutes: minutes, ...compose(account.platform, source) }));
+  return { video, text, targets, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes };
 }
 
 /** Starts a campaign: one post per chosen account, then wakes the worker. */
 export async function createCampaign(project, input) {
   const plan = planCampaign(project, input);
-  const { video, text, posts, pictureAt, dryRun, scheduledAt, name } = plan;
+  const { video, text, posts, pictureAt, dryRun, scheduledAt, name, warmupLikes } = plan;
   if (video && posts.some((p) => p.kind !== 'text') && !fs.existsSync(video.file_path)) throw bad(`The video file is missing: ${video.file_path}`);
 
   // The picture is made first, so a campaign never starts with a post it cannot send.
@@ -141,9 +152,10 @@ export async function createCampaign(project, input) {
       project.id, name, video?.id ?? null, text.title, text.description, text.hashtags, pictureAt, draft ? 1 : 0, dryRun, scheduledAt,
     );
     const ids = posts.map((p) => Number(run(
-      `INSERT INTO posts (campaign_id, project_id, video_id, account_id, platform, kind, title, caption, dry_run, scheduled_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO posts (campaign_id, project_id, video_id, account_id, platform, kind, title, caption, dry_run, scheduled_at, warmup_minutes, warmup_likes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       campaignId, project.id, p.kind === 'text' ? null : video.id, p.account.id, p.account.platform, p.kind, p.title, p.caption, dryRun, scheduledAt,
+      p.warmupMinutes, p.warmupMinutes ? warmupLikes : 0,
     ).lastInsertRowid));
     return { campaignId: Number(campaignId), postIds: ids };
   })();

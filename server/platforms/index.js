@@ -19,6 +19,8 @@ export const platformList = () => list.map((p) => ({
   notes: p.notes || '',
   // What this platform can be sent: a video, a picture, text only.
   kinds: p.kinds || ['video'],
+  // The feed a warm-up watches on this platform, if it has one.
+  feed: p.feed?.name || null,
 }));
 
 /** True when the account's saved browser profile still holds the platform's sign-in cookie. */

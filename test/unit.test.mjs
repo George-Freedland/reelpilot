@@ -198,4 +198,46 @@ test('a campaign plan checks what each platform can take', async () => {
   assert.deepEqual(planCampaign(project, { description: 'To all', kind: 'text', allConnected: true }).targets.map((t) => t.account.id), [x]);
   assert.equal(planCampaign(project, { videoId: clip, allConnected: true }).targets.length, 3);
   assert.throws(() => planCampaign(project, { videoId: clip, accountIds: [] }), /Pick at least one account/);
+
+  // Warm-up: only where it was ticked and only on platforms with a feed; never longer than the limit.
+  const warm = planCampaign(project, { videoId: clip, warmupMinutes: 99, targets: [{ accountId: instagram, kind: 'video', warmup: true }, { accountId: tiktok, kind: 'video' }, { accountId: x, kind: 'video', warmup: true }] });
+  assert.deepEqual(warm.posts.map((p) => p.warmupMinutes), [15, 0, 0]);
+  assert.equal(warm.warmupLikes, 3);
+  assert.deepEqual(planCampaign(project, { videoId: clip, warmupMinutes: 2, allConnected: true }).posts.map((p) => [p.account.platform, p.warmupMinutes]),
+    [['instagram', 2], ['tiktok', 2], ['x', 0]], 'without per-account choices, every account with a feed warms up');
+  assert.ok(planCampaign(project, { videoId: clip, allConnected: true }).posts.every((p) => p.warmupMinutes === 0), 'no warm-up unless asked');
+});
+
+test('suggestions come from the numbers', async () => {
+  const { suggestionsFrom } = await import('../server/insights.js');
+  assert.deepEqual(suggestionsFrom({ posts: [], accounts: [], lastOut: null }), []);
+  const at = (hour) => new Date(2026, 0, 5, hour).toISOString();
+  const post = (campaign, platform, views, extra = {}) => ({
+    campaign_id: campaign, campaign: `Campaign ${campaign}`, platform, kind: 'video', finished_at: at(9), hashtags: '#a', duration: 20,
+    views, likes: 0, comments: 0, shares: 0, saves: 0, views_before: null, warmup_done_at: null, ...extra,
+  });
+  const accounts = [{ platform: 'instagram', status: 'connected' }, { platform: 'x', status: 'connected' }, { platform: 'linkedin', status: 'connected' }];
+  const data = {
+    accounts,
+    lastOut: at(9),
+    posts: [
+      post(1, 'instagram', 900, { likes: 9 }), post(1, 'x', 100, { likes: 20 }),
+      post(2, 'instagram', 300, { views_before: 100 }), post(2, 'x', 40),
+      post(3, 'instagram', 200), post(3, 'x', 30),
+    ],
+  };
+  const titles = suggestionsFrom(data, new Date(2026, 0, 6).getTime()).map((s) => s.title);
+  assert.ok(titles.includes('Lead with Instagram'), titles.join(' | '));
+  assert.ok(titles.includes('X viewers react the most'));
+  assert.ok(titles.includes('Make another like "Campaign 1"'));
+  assert.ok(titles.includes('"Campaign 2" is still climbing on Instagram'));
+  assert.ok(titles.includes('Nothing published on LinkedIn yet'));
+  assert.ok(titles.some((t) => /^Try a text-only post on/.test(t)));
+  assert.ok(!titles.includes('These are early signals'), 'three campaigns are enough to compare');
+
+  // One campaign says little, and the suggestions say so.
+  const early = suggestionsFrom({ ...data, posts: data.posts.slice(0, 2) }, new Date(2026, 0, 20).getTime());
+  assert.equal(early.at(-1).title, 'These are early signals');
+  assert.ok(early.some((s) => s.title === 'Nothing has gone out for 14 days'));
+  assert.ok(early.length <= 7);
 });

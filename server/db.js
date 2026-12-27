@@ -33,7 +33,13 @@ CREATE TABLE IF NOT EXISTS ${name} (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   started_at TEXT,
   finished_at TEXT,
-  metrics_checked_at TEXT
+  metrics_checked_at TEXT,
+  -- Feed warm-up before posting: minutes to watch (0 = none), how many clips may be liked, and what happened.
+  warmup_minutes REAL NOT NULL DEFAULT 0,
+  warmup_likes INTEGER NOT NULL DEFAULT 0,
+  warmup_watched INTEGER NOT NULL DEFAULT 0,
+  warmup_liked INTEGER NOT NULL DEFAULT 0,
+  warmup_done_at TEXT
 );`;
 const POST_INDEXES = `
 CREATE INDEX IF NOT EXISTS posts_status ON posts(status);
@@ -283,8 +289,23 @@ if (firstRelease) {
   })();
   db.pragma('foreign_keys = ON');
 }
-// Feed warm-up was removed; its records go with it.
+// Warm-up is now part of a post, so the separate records of the first release go.
 db.exec('DROP TABLE IF EXISTS warmups');
+addColumn('posts', 'warmup_minutes', 'REAL NOT NULL DEFAULT 0');
+addColumn('posts', 'warmup_likes', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('posts', 'warmup_watched', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('posts', 'warmup_liked', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('posts', 'warmup_done_at', 'TEXT');
+
+// What to post next, worked out from a project's numbers after each analytics run.
+db.exec(`
+CREATE TABLE IF NOT EXISTS suggestions (
+  project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  items TEXT NOT NULL DEFAULT '[]',        -- JSON: [{ title, detail }], worked out from the numbers
+  ai_items TEXT NOT NULL DEFAULT '[]',     -- the same shape, written by the model when AI assist is on
+  ai_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);`);
 
 // A chat that was mid-reply when the server stopped goes back to waiting for you.
 db.prepare(`UPDATE chats SET status = 'idle' WHERE status = 'running'`).run();

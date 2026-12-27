@@ -18,6 +18,7 @@ const HELP = `reelpilot <command>
             [--title "..."] [--hashtags "#a #b"]
   options for upload and post:
             [--platforms instagram,tiktok,youtube,x,linkedin]   default: every connected account that takes the format
+            [--warmup <minutes>]                watch the feed first on accounts that have one
             [--dry-run] [--at <ISO time>] [--wait]
   status    --project <name>                    recent posts and their state
   analytics --project <name>                    totals and per-campaign numbers
@@ -136,6 +137,7 @@ async function startCampaign(project, flags, kind, content) {
   if (!targets.length) throw new Error('No connected account matches. Connect accounts in the ReelPilot dashboard first.');
   const { postIds } = await api('POST', `/projects/${project.id}/campaigns`, {
     ...content, kind, accountIds: targets.map((a) => a.id), dryRun: !!flags['dry-run'], scheduledAt: flags.at || null,
+    warmupMinutes: Number(flags.warmup) || 0,
   });
   return postIds;
 }
