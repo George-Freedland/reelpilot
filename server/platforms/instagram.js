@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport } from './util.js';
+import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
   id: 'instagram',
@@ -119,13 +119,38 @@ export default {
     if (out.views === undefined && account?.handle && /\/reel\//.test(post.post_url)) {
       const tile = `a[href*="/reel/${reelId(post.post_url)}"]`;
       await page.goto(reelsPage(account.handle), { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-      const text = await page.locator(tile).first().innerText({ timeout: 12000 }).catch(() => '');
+      // The tab loads a dozen reels at a time, so an older one appears only after scrolling down to it.
+      await page.locator('a[href*="/reel/"]').first().waitFor({ timeout: 12000 }).catch(() => {});
+      for (let round = 0; round < 15 && !(await page.locator(tile).count()); round += 1) {
+        await page.mouse.wheel(0, 2600);
+        await page.waitForTimeout(1100);
+      }
+      const text = await page.locator(tile).first().innerText({ timeout: 3000 }).catch(() => '');
       const views = /\d/.test(text) ? parseCount(text) : null;
       if (views !== null) out.views = views;
     }
     return out;
   },
 
+  postKey: (url) => postId(url || ''),
+
+  /** The posts already on the profile: reels as videos, everything else as pictures. */
+  async existing(page, account, { limit = 30 } = {}) {
+    if (!account.handle) return [];
+    const rows = await listTiles(page, profileOf(account.handle), POST_LINK, limit);
+    return uniquePosts(rows.map((r) => {
+      const id = /\/(?:reel|p)\/([\w-]+)/.exec(r.href)?.[1];
+      if (!id) return null;
+      const reel = /\/reel\//.test(r.href);
+      return {
+        key: id,
+        url: `https://www.instagram.com/${reel ? 'reel' : 'p'}/${id}/`,
+        kind: reel ? 'video' : 'image',
+        title: tileTitle(r.alt.replace(/^Photo (?:shared )?by .*? on [^.]*\.\s*/i, ''), r.label),
+        postedAt: dateOf(id),
+      };
+    }), limit);
+  },
 };
 
 const REEL_LINK = 'a[href*="/reel/"]';
@@ -134,3 +159,12 @@ const POST_LINK = 'a[href*="/p/"], a[href*="/reel/"]';
 const profileOf = (handle) => `https://www.instagram.com/${handle.replace(/^@/, '')}/`;
 const postId = (href) => /\/(?:reel|p)\/([\w-]+)/.exec(href)?.[1] || href;
 const reelId = postId;
+
+// A post's short code is its numeric id in base 64, and the id starts with the time it was made.
+const CODE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+export function dateOf(code) {
+  if (!/^[\w-]{6,12}$/.test(code)) return null;
+  let id = 0n;
+  for (const ch of code) id = id * 64n + BigInt(CODE.indexOf(ch));
+  return postDate(Number((id >> 23n) + 1314220021721n));
+}

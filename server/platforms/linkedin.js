@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText } from './util.js';
+import { countsFromText, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
   id: 'linkedin',
@@ -75,5 +75,54 @@ export default {
     });
     const likes = countsFromText(`${raw.reactions.trim()} reactions`, { likes: 'reactions' }).likes;
     return { ...fromBody, ...(Number.isFinite(likes) ? { likes } : {}) };
+  },
+
+  postKey: (url) => /(?:activity|ugcPost|share)[:-](\d{10,})/.exec(decodeURIComponent(url || ''))?.[1] || url,
+
+  /**
+   * The posts on the person's activity page, or on the company page when the
+   * account's start page is one. A LinkedIn post id starts with the time it was made.
+   */
+  async existing(page, account, { limit = 30 } = {}) {
+    const company = /linkedin\.com\/company\/([^/?#]+)/.exec(account.start_url || '')?.[1];
+    if (!company && !account.handle) return [];
+    const url = company
+      ? `https://www.linkedin.com/company/${company}/posts/`
+      : `https://www.linkedin.com/in/${account.handle}/recent-activity/all/`;
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    } catch {
+      return [];
+    }
+    const card = '[data-urn^="urn:li:activity:"], [data-id^="urn:li:activity:"]';
+    await page.locator(card).first().waitFor({ timeout: 20000 }).catch(() => {});
+    const found = new Map();
+    let idle = 0;
+    for (let round = 0; round < 25 && idle < 3 && found.size < limit; round += 1) {
+      const rows = await page.evaluate((sel) => [...document.querySelectorAll(sel)].map((el) => ({
+        urn: el.getAttribute('data-urn') || el.getAttribute('data-id') || '',
+        text: (el.querySelector('.update-components-text, .feed-shared-update-v2__description, .break-words')?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+        video: !!el.querySelector('video, .update-components-linkedin-video'),
+        photo: !!el.querySelector('.update-components-image img'),
+        // A repost shows whose post it is in a header above the post itself.
+        repost: !!el.querySelector('.update-components-header'),
+      })), card).catch(() => []);
+      const before = found.size;
+      for (const r of rows) if (r.urn && !found.has(r.urn)) found.set(r.urn, r);
+      idle = found.size === before ? idle + 1 : 0;
+      await page.evaluate(() => window.scrollBy(0, window.innerHeight * 2)).catch(() => {});
+      await page.waitForTimeout(1500);
+    }
+    return uniquePosts([...found.values()].filter((r) => !r.repost).map((r) => {
+      const id = /activity:(\d{10,})/.exec(r.urn)?.[1];
+      if (!id) return null;
+      return {
+        key: id,
+        url: `https://www.linkedin.com/feed/update/urn:li:activity:${id}/`,
+        kind: r.video ? 'video' : r.photo ? 'image' : 'text',
+        title: tileTitle(r.text),
+        postedAt: postDate(Number(BigInt(id) >> 22n)),
+      };
+    }), limit);
   },
 };

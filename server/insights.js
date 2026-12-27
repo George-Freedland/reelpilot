@@ -18,12 +18,16 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const list = (items) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 const nameOf = (id) => platforms[id]?.name || id;
 const reactions = (r) => (r.likes || 0) + (r.comments || 0) + (r.shares || 0) + (r.saves || 0);
+const shorten = (text, max = 60) => {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+};
 
 /** Everything the rules (and the model) look at: published posts with their latest numbers. */
 export function gather(projectId) {
   const posts = all(
-    `SELECT x.id, x.campaign_id, x.platform, x.kind, x.finished_at, x.warmup_minutes, x.warmup_done_at,
-       c.name AS campaign, c.title, c.description, c.hashtags, v.duration,
+    `SELECT x.id, x.campaign_id, x.platform, x.kind, x.finished_at, x.warmup_minutes, x.warmup_done_at, x.title AS post_title,
+       c.imported, c.name AS campaign, c.title, c.description, c.hashtags, v.duration,
        m.views, m.likes, m.comments, m.shares, m.saves,
        (SELECT views FROM metrics WHERE post_id = x.id AND id < m.id ORDER BY id DESC LIMIT 1) AS views_before
      FROM posts x JOIN campaigns c ON c.id = x.campaign_id LEFT JOIN videos v ON v.id = x.video_id
@@ -41,10 +45,14 @@ export function suggestionsFrom({ posts, accounts, lastOut }, today = Date.now()
   const out = [];
   const add = (title, detail) => out.push({ title, detail });
 
-  const campaigns = [...new Set(posts.map((p) => p.campaign_id))].map((id) => {
-    const mine = posts.filter((p) => p.campaign_id === id);
+  // Campaigns sent with ReelPilot, and the posts that were on the accounts before it.
+  const sent = posts.filter((p) => !p.imported);
+  const earlier = posts.filter((p) => p.imported);
+  const campaigns = [...new Set(sent.map((p) => p.campaign_id))].map((id) => {
+    const mine = sent.filter((p) => p.campaign_id === id);
     return { id, name: mine[0].campaign, hashtags: mine[0].hashtags, duration: mine[0].duration, posts: mine, views: sum(mine, 'views'), kinds: [...new Set(mine.map((p) => p.kind))] };
   });
+  const titleOf = (p) => (p.imported ? shorten(p.post_title) || `an earlier ${KIND[p.kind]} post` : p.campaign);
 
   // Where the views are.
   const byPlatform = [...new Set(posts.map((p) => p.platform))]
@@ -74,6 +82,17 @@ export function suggestionsFrom({ posts, accounts, lastOut }, today = Date.now()
     const how = `It went out as ${best.kinds.map((k) => KIND[k]).join(' and ')}${best.duration && best.kinds.includes('video') ? `, a ${Math.round(best.duration)}-second clip` : ''}${tags ? `, tagged ${tags}` : ''}.`;
     add(`Make another like "${best.name}"`,
       `It is your best campaign so far with ${n0(best.views)} views${times >= 1.3 ? `, ${times.toFixed(1)} times the average of the others` : ''}. ${how} Reuse its opening and subject for the next one.`);
+  }
+
+  // The earlier post to build on.
+  const old = earlier.filter((p) => p.views > 0).sort((a, b) => b.views - a.views);
+  if (old.length >= 3) {
+    const best = old[0];
+    const others = avg(old.slice(1), 'views');
+    if (best.views >= others * 1.5) {
+      add(`Build on your top earlier post${best.post_title ? `: "${shorten(best.post_title)}"` : ''}`,
+        `Of the ${old.length} earlier posts read in, this ${KIND[best.kind]} post on ${nameOf(best.platform)} has the most views: ${n0(best.views)}, ${(best.views / Math.max(1, others)).toFixed(1)} times the average of the others. Make a new campaign on the same subject.`);
+    }
   }
 
   // Which format works.
@@ -113,7 +132,7 @@ export function suggestionsFrom({ posts, accounts, lastOut }, today = Date.now()
   }
 
   // Does the warm-up pay off on the platforms that have a feed?
-  const feedPosts = posts.filter((p) => platforms[p.platform]?.feed);
+  const feedPosts = sent.filter((p) => platforms[p.platform]?.feed);
   const warm = feedPosts.filter((p) => p.warmup_done_at);
   const cold = feedPosts.filter((p) => !p.warmup_done_at);
   if (warm.length >= 2 && cold.length >= 2) {
@@ -135,7 +154,7 @@ export function suggestionsFrom({ posts, accounts, lastOut }, today = Date.now()
   const rising = posts.filter((p) => p.views_before != null && p.views - p.views_before >= 10 && p.views - p.views_before >= p.views_before * 0.2)
     .sort((a, b) => (b.views - b.views_before) - (a.views - a.views_before))[0];
   if (rising) {
-    add(`"${rising.campaign}" is still climbing on ${nameOf(rising.platform)}`,
+    add(`"${titleOf(rising)}" is still climbing on ${nameOf(rising.platform)}`,
       `It gained ${n0(rising.views - rising.views_before)} views since the previous collection (${n0(rising.views_before)} to ${n0(rising.views)}). Reply to its comments and post a follow-up on the same subject while it is being shown.`);
   }
 
@@ -155,15 +174,24 @@ export function suggestionsFrom({ posts, accounts, lastOut }, today = Date.now()
   if (days >= 7) add(`Nothing has gone out for ${days} days`, 'Accounts that post regularly are shown more. Schedule the next campaign now, even a short one.');
 
   const top = out.slice(0, 6);
-  if (campaigns.length < 3) {
-    top.push({ title: 'These are early signals', detail: `Only ${plural(campaigns.length, 'campaign')} ${campaigns.length === 1 ? 'has' : 'have'} numbers so far. Comparisons become reliable after three or more, ideally posted on different days.` });
+  if (campaigns.length < 3 && earlier.length < 5) {
+    const what = campaigns.length || !earlier.length ? plural(campaigns.length, 'campaign') : plural(earlier.length, 'earlier post');
+    const one = (campaigns.length || earlier.length) === 1;
+    top.push({ title: 'These are early signals', detail: `Only ${what} ${one ? 'has' : 'have'} numbers so far. Comparisons become reliable after three or more campaigns, ideally posted on different days.` });
   }
   return top;
 }
 
+const earlierFact = (p) => ({
+  platform: nameOf(p.platform), format: KIND[p.kind], text: shorten(p.post_title, 200) || null, postedAt: p.finished_at,
+  views: p.views, likes: p.likes, comments: p.comments, shares: p.shares, saves: p.saves,
+});
+
 /** The numbers in a compact form for the model. */
-function factsFor(project, data) {
-  const { posts, accounts } = data;
+export function factsFor(project, data) {
+  const { accounts } = data;
+  const posts = data.posts.filter((p) => !p.imported);
+  const earlier = data.posts.filter((p) => p.imported).sort((a, b) => (b.views || 0) - (a.views || 0));
   const campaigns = [...new Set(posts.map((p) => p.campaign_id))].map((id) => {
     const mine = posts.filter((p) => p.campaign_id === id);
     const c = mine[0];
@@ -179,6 +207,13 @@ function factsFor(project, data) {
     project: project.name,
     connectedAccounts: accounts.filter((a) => a.status === 'connected').map((a) => `${nameOf(a.platform)} (takes ${(platforms[a.platform]?.kinds || ['video']).map((k) => KIND[k]).join(', ')})`),
     campaigns,
+    // What was on the accounts before ReelPilot: the most viewed, and the least viewed for contrast.
+    earlierPosts: earlier.length ? {
+      count: earlier.length,
+      averageViews: Math.round(avg(earlier, 'views')),
+      mostViewed: earlier.slice(0, 15).map(earlierFact),
+      leastViewed: earlier.length > 20 ? earlier.slice(-5).map(earlierFact) : [],
+    } : null,
     findings: suggestionsFrom(data).map((s) => `${s.title}: ${s.detail}`),
   };
 }

@@ -68,6 +68,83 @@ export async function newPostLink(page, url, selector, before, key = (href) => h
   return null;
 }
 
+/**
+ * What a profile page lists: one row per element matching `selector`, read as the
+ * page is scrolled until `limit` different links are found or nothing new loads.
+ * Each row has the link, the texts around it, and a date when the page shows one.
+ */
+export async function listTiles(page, url, selector, limit = 30) {
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  } catch {
+    return [];
+  }
+  await page.locator(selector).first().waitFor({ timeout: 15000 }).catch(() => {});
+  const found = new Map();
+  let idle = 0;
+  for (let round = 0; round < 25 && idle < 3; round += 1) {
+    const rows = await page.evaluate((sel) => [...document.querySelectorAll(sel)].map((a) => {
+      const box = a.closest('article') || a;
+      const clip = (v, n) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+      return {
+        href: a.href || a.getAttribute('data-href') || '',
+        text: clip(a.innerText, 300),
+        alt: clip(a.querySelector('img[alt]')?.alt, 300),
+        label: clip(a.getAttribute('aria-label') || a.getAttribute('title'), 300),
+        time: box.querySelector('time[datetime]')?.getAttribute('datetime') || null,
+        body: clip(box.querySelector('[data-testid="tweetText"], div[lang]')?.innerText, 300),
+        video: !!box.querySelector('video, [data-testid="videoPlayer"], [data-testid="videoComponent"], img[src*="video_thumb"]'),
+        photo: !!box.querySelector('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"]'),
+      };
+    }), selector).catch(() => []);
+    const before = found.size;
+    for (const row of rows) {
+      if (!row.href) continue;
+      const had = found.get(row.href);
+      if (!had) {
+        found.set(row.href, row);
+        continue;
+      }
+      // A tile often has two links to the same post (its picture and its title): keep the most of both.
+      for (const key of ['text', 'alt', 'label', 'body']) if (row[key].length > had[key].length) had[key] = row[key];
+      had.time ||= row.time;
+      had.video ||= row.video;
+      had.photo ||= row.photo;
+    }
+    idle = found.size === before ? idle + 1 : 0;
+    if (found.size >= limit) break;
+    await page.evaluate(() => window.scrollBy(0, window.innerHeight * 2)).catch(() => {});
+    await page.waitForTimeout(1300);
+  }
+  return [...found.values()];
+}
+
+/** Keeps the first row for each post id, at most `limit` of them. */
+export function uniquePosts(items, limit) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    if (!item || !item.key || seen.has(item.key)) continue;
+    seen.add(item.key);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** An ISO date, or null when the value is not a believable posting date. */
+export function postDate(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < Date.UTC(2005, 0, 1) || n > Date.now() + 86.4e6) return null;
+  return new Date(n).toISOString();
+}
+
+/** A post title from whatever text a profile tile carries: one line, no trailing hashtags run. */
+export const tileTitle = (...texts) => {
+  const text = texts.find((t) => t && t.trim()) || '';
+  return text.replace(/\s+/g, ' ').trim().slice(0, 140);
+};
+
 /** Clicks the first match of `selector` that is actually inside the viewport. */
 export async function clickInViewport(page, selector) {
   return page.evaluate((sel) => {

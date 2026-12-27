@@ -52,6 +52,7 @@ const state = {
   queueFilter: 'all',
   campOpen: new Map(),   // campaign id -> whether its card is open
   newVideoId: null,      // video picked on the Videos page for a new campaign
+  fromDraft: null,       // the draft opened in the campaign form
   activeCount: 0,
 };
 
@@ -200,11 +201,16 @@ const views = {
             <td>${a.connecting ? h`<span class="chip live">Waiting for you to sign in</span>`
               : a.status === 'connected' ? h`<span class="chip ok">Connected</span>`
               : a.status === 'needs_login' ? h`<span class="chip warn">Signed out</span>` : h`<span class="chip">Not connected</span>`}
-              ${a.last_checked_at && !a.connecting ? h`<div class="muted small nowrap">checked ${ago(a.last_checked_at)}</div>` : ''}</td>
+              ${a.last_checked_at && !a.connecting ? h`<div class="muted small nowrap">checked ${ago(a.last_checked_at)}</div>` : ''}
+              ${a.importing ? h`<div class="small"><span class="chip live">Reading existing posts</span> <span class="muted">${a.importing}</span></div>`
+                : a.earlierPosts ? h`<div class="muted small">${a.earlierPosts} earlier post${a.earlierPosts === 1 ? '' : 's'} in <a href="#/analytics">analytics</a></div>`
+                : a.import_existing && !a.imported_at && a.status !== 'connected' ? h`<div class="muted small">existing posts are read in after you connect</div>` : ''}
+              ${a.importNote && !a.importing ? h`<div class="muted small">${a.importNote}</div>` : ''}</td>
             <td><div class="row acts">
               ${a.connecting ? h`<button data-act="cancelConnect" data-id="${a.id}">Close window</button>`
                 : h`${a.status === 'connected' ? '' : h`<button class="primary" data-act="connect" data-id="${a.id}">Connect</button>`}
                     <button data-act="checkAccount" data-id="${a.id}">Check</button>`}
+              ${a.canImport && a.status === 'connected' && !a.connecting && !a.importing ? h`<button data-act="importExisting" data-id="${a.id}" title="Read the posts already on this account into analytics. Nothing is changed on ${platform(a.platform).name}.">${a.imported_at ? 'Check for newer posts' : 'Import existing posts'}</button>` : ''}
               <button data-act="editAccount" data-id="${a.id}">Edit</button>
               <button class="danger" data-act="removeAccount" data-id="${a.id}" data-label="${a.label}">Remove</button>
             </div></td></tr>`)}
@@ -212,6 +218,7 @@ const views = {
           <form class="row" data-submit="addAccount" data-project="${p.id}" data-name="${p.name}">
             <select name="platform" style="width:150px" aria-label="Platform">${state.platforms.map((x) => h`<option value="${x.id}">${x.name}</option>`)}</select>
             <input class="grow" style="width:auto" name="label" placeholder="Name (optional), e.g. ${p.name} main" maxlength="80" aria-label="Account name">
+            <label class="check" title="After you connect the account, its latest posts (up to 30) are read into analytics with their numbers, so suggestions and AI-written campaigns start from the full picture. Nothing is changed on the platform."><input type="checkbox" name="importExisting"> Include existing posts in analytics</label>
             <button>Add account to ${p.name}</button>
           </form>
         </section>`)}
@@ -252,7 +259,29 @@ const views = {
   new: {
     title: 'New campaign',
     live: false,
-    after: () => { const form = $('form[data-submit=startCampaign]'); if (form) changes.campaignForm(null, form); },
+    after: () => {
+      const form = $('form[data-submit=startCampaign]');
+      if (!form) return;
+      changes.campaignForm(null, form);
+      // Opened from a draft: its text, format and accounts are filled in, ready to change.
+      const d = state.fromDraft;
+      if (!d || form.dataset.draft === String(d.id)) return;
+      form.dataset.draft = String(d.id);
+      const mode = d.kind === 'text' || !d.videoId ? 'text' : 'video';
+      const radio = form.querySelector(`[name=content][value=${mode}]`);
+      if (radio && !radio.disabled) radio.checked = true;
+      changes.campaignForm(form.querySelector('[name=content]:checked'), form);
+      for (const key of ['name', 'title', 'description', 'hashtags']) form.querySelector(`[name="${key}"]`).value = d[key] || '';
+      form.dataset.edited = '1';
+      const wanted = new Set(d.accounts.map((a) => a.id));
+      for (const row of form.querySelectorAll('.target')) {
+        const box = row.querySelector('input[type=checkbox]');
+        const select = row.querySelector('select');
+        if (!box.disabled) box.checked = wanted.has(Number(box.value));
+        if (box.checked && [...select.options].some((o) => o.value === d.kind && !o.disabled)) select.value = d.kind;
+      }
+      changes.campaignForm(form.querySelector('.target input[type=checkbox]'), form);
+    },
     load: async () => {
       const [videos, accounts] = await Promise.all([api('GET', `/projects/${pid()}/videos`), api('GET', `/projects/${pid()}/accounts`)]);
       return { videos: videos.videos, accounts: accounts.accounts };
@@ -263,7 +292,9 @@ const views = {
       }
       const chosen = videos.find((v) => v.id === state.newVideoId) || videos[0] || null;
       return h`
-        ${head('New campaign', `One thing to say, sent to the ${currentProject().name} accounts you choose. Each account gets one post.`)}
+        ${head(state.fromDraft ? `Draft: ${state.fromDraft.name}` : 'New campaign', state.fromDraft
+          ? 'Written by AI from your analytics. Change anything, then start it. The draft is removed once the campaign starts.'
+          : `One thing to say, sent to the ${currentProject().name} accounts you choose. Each account gets one post.`)}
         <form class="stack" data-submit="startCampaign" data-change="campaignForm">
           <div class="card fields">
             <h2>1. What to post</h2>
@@ -325,8 +356,11 @@ const views = {
   campaigns: {
     title: 'Campaigns',
     live: true,
-    load: async () => (await api('GET', `/projects/${pid()}/campaigns`)).campaigns,
-    render: (campaigns) => {
+    load: async () => {
+      const [list, drafts] = await Promise.all([api('GET', `/projects/${pid()}/campaigns`), api('GET', `/projects/${pid()}/drafts`)]);
+      return { campaigns: list.campaigns, drafts };
+    },
+    render: ({ campaigns, drafts }) => {
       const filters = {
         all: ['All', () => true],
         active: ['In progress', (p) => ACTIVE.includes(p.status)],
@@ -340,8 +374,9 @@ const views = {
           h`<button class="primary" data-act="newCampaign">New campaign</button>`)}
         <div class="stack">
           <div class="row">${Object.entries(filters).map(([key, [label, fn]]) => h`<button class="${state.queueFilter === key ? 'primary' : ''}" data-act="queueFilter" data-key="${key}">${label} (${campaigns.filter(has(fn)).length})</button>`)}</div>
+          ${state.queueFilter === 'all' ? draftsCard(drafts) : ''}
           ${shown.length ? shown.map((c, i) => campaignCard(c, i))
-            : h`<div class="card empty">${campaigns.length ? 'Nothing here.' : h`No campaigns yet. <a href="#/new">Start the first one</a>.`}</div>`}
+            : h`<div class="card empty">${campaigns.length ? 'Nothing here.' : h`No campaigns yet. <a href="#/new">Start the first one</a>, or let AI write some above.`}</div>`}
         </div>`;
     },
   },
@@ -366,8 +401,8 @@ const views = {
             <button data-act="refreshMetrics" ${s.running ? new Raw('disabled') : ''}>Collect now</button></div>
             <span class="muted small">${s.running ? 'Collecting now…' : when}${s.everyHours ? ' The schedule covers all your projects and runs while ReelPilot is open.' : ''}</span>
           </div>
+          ${a.totals.posts || a.earlier.some((g) => g.posts.length) ? h`${suggestionCard(a.suggestions)}${draftMaker('Turn these numbers into campaigns')}` : ''}
         ${a.totals.posts ? h`
-          ${suggestionCard(a.suggestions)}
           <div class="tiles">${['views', 'likes', 'comments', 'shares', 'saves'].map((k) => h`<div class="card tile"><b>${compact(a.totals[k])}</b><span class="muted">${k[0].toUpperCase() + k.slice(1)}</span></div>`)}</div>
           <div class="card"><h2>Views over time</h2>${lineChart(a.timeline)}</div>
           <div class="card table-wrap"><h2>By platform</h2><table class="table">
@@ -387,7 +422,8 @@ const views = {
                   ${p.post_url ? h` · <a href="${p.post_url}" target="_blank" rel="noopener">View post</a>` : h` · <span class="muted">no link saved</span>`}</td>
                 <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td>
                 <td class="muted small nowrap">${p.metrics_at ? ago(p.metrics_at) : 'not yet'}</td></tr>`)}`)}
-          </table></div>` : h`<div class="card empty">Analytics appear here once a post is published.</div>`}
+          </table></div>` : h`<div class="card empty">${a.earlier.length ? 'Nothing has been published with ReelPilot yet. Your earlier posts are below.' : 'Analytics appear here once a post is published.'}</div>`}
+          ${earlierCard(a)}
         </div>`;
     },
   },
@@ -439,7 +475,7 @@ const views = {
             <h2>Token usage</h2>
             ${usage.calls ? h`<table class="table">
               <tr><th>Used for</th><th>Model</th><th class="num">Calls</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Est. cost</th></tr>
-              ${usage.rows.map((r) => h`<tr><td>${{ selector: 'Finding a page element', captions: 'Adapting captions', metrics: 'Reading analytics', chat: 'Assistant' }[r.purpose] || r.purpose}</td>
+              ${usage.rows.map((r) => h`<tr><td>${{ selector: 'Finding a page element', captions: 'Adapting captions', metrics: 'Reading analytics', chat: 'Assistant', suggestions: 'Writing suggestions', campaigns: 'Writing draft campaigns' }[r.purpose] || r.purpose}</td>
                 <td>${r.model}</td><td class="num">${num(r.calls)}</td><td class="num">${num(r.input_tokens)}</td><td class="num">${num(r.output_tokens)}</td>
                 <td class="num">${r.cost == null ? '–' : `$${r.cost.toFixed(4)}`}</td></tr>`)}
             </table>` : h`<p class="muted">No AI calls yet.</p>`}
@@ -536,6 +572,68 @@ function postActions(p) {
   if (p.status === 'unconfirmed') return h`<button data-act="postDetail" data-id="${p.id}">Resolve</button>`;
   if (['failed', 'canceled', 'needs_login'].includes(p.status)) return h`<button data-act="retryPost" data-id="${p.id}">Retry</button><button data-act="postDetail" data-id="${p.id}" title="You posted this one yourself: paste its link">Posted by hand</button>`;
   return h`<button data-act="postDetail" data-id="${p.id}">Details</button>`;
+}
+
+// Posts that were on the accounts before ReelPilot, at the bottom of Analytics.
+function earlierCard(a) {
+  if (!a.earlier.length) {
+    return h`<div class="card"><h2>Earlier posts</h2><p class="muted" style="margin:0">Posts that were on your accounts before ReelPilot can be counted too, so suggestions and AI-written campaigns start from the full picture. On <a href="#/accounts">Accounts</a>, press "Import existing posts" next to an account.</p></div>`;
+  }
+  const date = (t) => (t ? parseTime(t).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '');
+  return h`<div class="card table-wrap"><h2>Earlier posts</h2>
+    <p class="muted small" style="margin:0 0 8px">What was already on your accounts, most viewed first. These numbers are read again once every ${a.earlierEveryDays} days, and they count towards the suggestions above.</p>
+    <table class="table tree">
+      <tr><th>Account and its earlier posts</th><th>Posted</th><th class="num">Views</th><th class="num">Likes</th><th class="num">Comments</th><th class="num">Shares</th><th>Read</th></tr>
+      ${a.earlier.map((g) => h`<tr class="group">
+          <td>${plat(g.account.platform)} <span class="muted">${g.account.label}${g.account.handle ? ` · ${g.account.handle}` : ''}</span>
+            <span class="muted small"> · ${g.posts.length} post${g.posts.length === 1 ? '' : 's'}</span>
+            ${g.account.importing ? h` <span class="chip live">Reading</span> <span class="muted small">${g.account.importing}</span>` : ''}</td>
+          <td></td>
+          <td class="num"><b>${num(g.totals.views)}</b></td><td class="num"><b>${num(g.totals.likes)}</b></td><td class="num"><b>${num(g.totals.comments)}</b></td><td class="num"><b>${num(g.totals.shares)}</b></td>
+          <td>${g.account.importing ? '' : h`<button class="danger" data-act="removeEarlier" data-id="${g.account.id}" data-label="${g.account.label}">Remove</button>`}</td></tr>
+        ${g.posts.map((p) => h`<tr class="sub">
+          <td><span class="muted">${KIND[p.kind]}</span> · ${p.title ? h`<span class="truncate" style="display:inline-block;max-width:340px;vertical-align:bottom" title="${p.title}">${p.title}</span> · ` : ''}<a href="${p.post_url}" target="_blank" rel="noopener">View post</a></td>
+          <td class="muted small nowrap">${date(p.finished_at)}</td>
+          <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td>
+          <td class="muted small nowrap">${p.metrics_at ? ago(p.metrics_at) : 'not yet'}</td></tr>`)}`)}
+    </table></div>`;
+}
+
+// The buttons that have AI write 1, 5 or 10 campaigns from the project's analytics.
+function draftMaker(label, busy = false) {
+  return h`<div class="row draft-maker"><span class="grow"><b>${label}</b><br><span class="muted small">AI writes each one in full: the text, the format, the accounts and a video. They wait as drafts until you launch them. Runs on your own API key.</span></span>
+    ${[1, 5, 10].map((n) => h`<button data-act="generateDrafts" data-count="${n}" ${busy ? new Raw('disabled') : ''}>Write ${n}</button>`)}</div>`;
+}
+
+// Campaigns written by AI, waiting on the Campaigns page to be launched, edited or removed.
+function draftsCard(d) {
+  const drafts = d.drafts;
+  return h`<section class="card fields drafts">
+    <div class="row"><h2 class="grow" style="margin:0">Drafts ${drafts.length ? h`<span class="muted small" style="font-weight:400">${drafts.length} waiting for you</span>` : ''}</h2>
+      ${drafts.length > 1 ? h`<button class="link" data-act="removeDrafts">Remove all</button>` : ''}</div>
+    ${draftMaker(drafts.length ? 'Write more from your analytics' : 'Let AI write your next campaigns from your analytics', !!d.writing)}
+    ${d.writing ? h`<div class="note"><span class="chip live">Writing</span> ${d.writing}. This takes a minute or two.</div>` : ''}
+    ${d.error && !d.writing ? h`<div class="note warn">That did not work: ${d.error}</div>` : ''}
+    ${drafts.map((x) => h`<div class="draft">
+      ${postThumb(x.videoId, x.hasThumb, x.kind === 'text')}
+      <div class="grow body">
+        <div class="row"><b class="grow">${x.name}</b><span class="chip">${KIND[x.kind]}</span>
+          ${x.kind !== 'text' && !x.videoId ? (x.videoStatus === 'failed' ? h`<span class="chip bad">video failed</span>` : h`<span class="chip live">making the video</span>`)
+            : x.kind !== 'text' && x.scenes ? h`<span class="chip ok">new video · ${duration(x.videoSeconds)}</span>` : ''}</div>
+        <div class="small">${x.accounts.map((a) => h`<span class="to">${plat(a.platform)}</span>`)}</div>
+        ${x.title ? h`<div><b>${x.title}</b></div>` : ''}
+        <div class="text">${x.description}${x.hashtags ? h` <span class="muted">${x.hashtags}</span>` : ''}</div>
+        ${x.why ? h`<div class="muted small"><b>Why:</b> ${x.why}</div>` : ''}
+        ${x.waitingOn && x.videoStatus !== 'waiting' && x.videoStatus !== 'rendering' ? h`<div class="muted small">${x.waitingOn}</div>` : ''}
+        <div class="row">
+          <button class="primary" data-act="launchDraft" data-id="${x.id}" ${x.ready ? '' : new Raw('disabled')}>Launch</button>
+          <button data-act="launchDraft" data-id="${x.id}" data-dry="1" ${x.ready ? '' : new Raw('disabled')} title="Go through every step on the real sites but stop before the final post button">Dry run</button>
+          <button data-act="editDraft" data-id="${x.id}" ${x.kind !== 'text' && !x.videoId && x.videoStatus !== 'failed' && x.videoStatus ? new Raw('disabled') : ''} title="Open it in the campaign form to change the text, accounts, warm-up or schedule">Edit</button>
+          ${x.videoStatus === 'failed' ? h`<button data-act="draftVideo" data-id="${x.id}">Make the video again</button>` : ''}
+          <button class="danger right" data-act="removeDraft" data-id="${x.id}">Remove</button>
+        </div>
+      </div></div>`)}
+  </section>`;
 }
 
 // What to post next, worked out after each analytics run.
@@ -918,8 +1016,8 @@ const actions = {
     render();
   },
   queueFilter: ({ key }) => { state.queueFilter = key; render(); },
-  newCampaign() { state.newVideoId = null; location.hash = '#/new'; },
-  campaignFor({ id }) { state.newVideoId = Number(id); location.hash = '#/new'; },
+  newCampaign() { state.newVideoId = null; state.fromDraft = null; location.hash = '#/new'; },
+  campaignFor({ id }) { state.newVideoId = Number(id); state.fromDraft = null; location.hash = '#/new'; },
   // Fills the campaign's text from the chosen video again, replacing what was typed.
   videoText(_, el) {
     const form = el.closest('form');
@@ -953,6 +1051,50 @@ const actions = {
     const { started } = await api('POST', `/campaigns/${id}/metrics`);
     toast(started ? `Collecting numbers for ${started} post${started === 1 ? '' : 's'}…` : 'No published post with a link to read yet.');
   },
+  // drafts
+  async generateDrafts({ count }, el) {
+    el.disabled = true;
+    await api('POST', `/projects/${pid()}/drafts/generate`, { count: Number(count) });
+    toast(`Writing ${count === '1' ? 'a campaign' : `${count} campaigns`}. They appear under Drafts on the Campaigns page.`);
+    state.queueFilter = 'all';
+    if (state.route === 'campaigns') render();
+    else location.hash = '#/campaigns';
+  },
+  async launchDraft({ id, dry }, el) {
+    el.disabled = true;
+    const { postIds } = await api('POST', `/drafts/${id}/launch`, { dryRun: !!dry });
+    toast(`${dry ? 'Dry run' : 'Campaign'} started: ${postIds.length} post${postIds.length === 1 ? '' : 's'}.`);
+    await refreshActiveCount();
+    render();
+  },
+  editDraft({ id }) {
+    state.fromDraft = state.data.drafts.drafts.find((x) => x.id === Number(id)) || null;
+    state.newVideoId = state.fromDraft?.videoId || null;
+    location.hash = '#/new';
+  },
+  async draftVideo({ id }) { await api('POST', `/drafts/${id}/video`); render(); },
+  async removeDraft({ id }) { await api('DELETE', `/drafts/${id}`); render(); },
+  removeDrafts() {
+    openDialog(h`<h2 style="margin:0">Remove every draft?</h2>
+      <p class="muted">The drafts of ${currentProject().name} are removed. Videos that were made for them stay in the library.</p>
+      <div class="row"><button class="danger" data-act="removeDraftsNow">Remove all drafts</button><button data-act="closeDialog">Keep them</button></div>`);
+  },
+  async removeDraftsNow() { await api('DELETE', `/projects/${pid()}/drafts`); dialog.close(); render(); },
+
+  // posts that were on an account before ReelPilot
+  async importExisting({ id }, el) {
+    el.disabled = true;
+    await api('POST', `/accounts/${id}/import`);
+    toast('Reading the posts already on this account. They appear at the bottom of Analytics.');
+    render();
+  },
+  removeEarlier({ id, label }) {
+    openDialog(h`<h2 style="margin:0">Remove the earlier posts of "${label}"?</h2>
+      <p class="muted">They and their numbers leave ReelPilot's analytics. Nothing is deleted on the platform, and you can import them again from Accounts.</p>
+      <div class="row"><button class="danger" data-act="removeEarlierNow" data-id="${id}">Remove from analytics</button><button data-act="closeDialog">Keep them</button></div>`);
+  },
+  async removeEarlierNow({ id }) { await api('DELETE', `/accounts/${id}/import`); dialog.close(); render(); },
+
   removeCampaign({ id, name }) {
     openDialog(h`<h2 style="margin:0">Remove "${name}"?</h2>
       <p class="muted">This removes the campaign, its posts and their numbers from ReelPilot. Nothing is deleted on the platforms: posts that went out stay up.</p>
@@ -1151,7 +1293,7 @@ const submits = {
   },
   async addAccount(data, form) {
     const label = data.label.trim() || `${form.dataset.name} ${platform(data.platform).name}`;
-    await api('POST', `/projects/${form.dataset.project}/accounts`, { ...data, label });
+    await api('POST', `/projects/${form.dataset.project}/accounts`, { ...data, label, importExisting: !!data.importExisting });
     render();
   },
   async saveProject(data, form) { await api('PATCH', `/projects/${form.dataset.id}`, data); dialog.close(); render(); },
@@ -1193,9 +1335,11 @@ const submits = {
       warmupLikes: !!data.warmupLikes,
       dryRun: !!data.dryRun,
       scheduledAt: data.scheduledAt ? new Date(data.scheduledAt).toISOString() : null,
+      draftId: state.fromDraft?.id || null,
     });
     toast(`Campaign started: ${postIds.length} post${postIds.length === 1 ? '' : 's'}.`);
     state.newVideoId = null;
+    state.fromDraft = null;
     await refreshActiveCount();
     location.hash = '#/campaigns';
   },
@@ -1404,6 +1548,6 @@ document.addEventListener('click', (e) => {
 });
 
 // A new page starts at its top, not where the last one was scrolled to.
-window.addEventListener('hashchange', () => { readRoute(); window.scrollTo(0, 0); render(); });
+window.addEventListener('hashchange', () => { readRoute(); if (state.route !== 'new') state.fromDraft = null; window.scrollTo(0, 0); render(); });
 
 start().catch((err) => { app.textContent = `ReelPilot could not start: ${err.message}`; });

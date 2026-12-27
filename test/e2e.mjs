@@ -92,6 +92,32 @@ try {
   assert.equal((await call('POST', `/api/accounts/${account.id}/check`)).connected, true);
   step('account sign-in is kept in its browser profile and detected');
 
+  // --- posts that were on the account before ReelPilot -----------------------------------
+  // Three posts are already on the sandbox account, made outside ReelPilot.
+  const outside = (body) => fetch(`${BASE}/sandbox/posts`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: 'sandbox_session=e2e_tester' }, body: JSON.stringify(body),
+  }).then((r) => r.json());
+  await outside({ title: 'An old video', caption: 'From last year', fileName: 'old.mp4', fileSize: 1000 });
+  await outside({ title: 'An old picture', caption: '', fileName: 'old.jpg', fileSize: 1000 });
+  await outside({ title: '', caption: 'An old thought, text only' });
+  const accountNow = async () => (await call('GET', `/api/projects/${project.id}/accounts`)).accounts.find((a) => a.id === account.id);
+  const importDone = () => waitFor('the existing posts to be read in', async () => {
+    const a = await accountNow();
+    return !a.importing && a.imported_at && a;
+  });
+  assert.equal((await accountNow()).canImport, true);
+  assert.equal((await call('POST', `/api/accounts/${account.id}/import`)).started, true);
+  assert.equal((await importDone()).earlierPosts, 3);
+  let withEarlier = await call('GET', `/api/projects/${project.id}/analytics`);
+  assert.equal(withEarlier.earlier.length, 1);
+  assert.deepEqual(withEarlier.earlier[0].posts.map((p) => p.kind).sort(), ['image', 'text', 'video']);
+  assert.ok(withEarlier.earlier[0].posts.every((p) => p.views > 0 && p.finished_at && p.post_url), 'each earlier post has its numbers, its date and its link');
+  assert.ok(withEarlier.earlier[0].posts.some((p) => p.title === 'An old video'));
+  assert.equal(withEarlier.totals.posts, 0, 'earlier posts are listed apart from what ReelPilot sent');
+  assert.equal((await call('GET', `/api/projects/${project.id}/campaigns`)).campaigns.length, 0, 'and they are not campaigns');
+  assert.equal((await call('GET', '/api/projects')).projects[0].published, 0);
+  step('existing posts on an account are read into analytics with their numbers (3 posts)');
+
   // --- library -----------------------------------------------------------------
   const imported = await call('POST', `/api/projects/${project.id}/videos/import`, { dir: clipsDir });
   assert.equal(imported.videos.length, 2);
@@ -191,6 +217,15 @@ try {
   assert.ok(ideas.items.every((i) => i.title && i.detail));
   assert.deepEqual(ideas.aiItems, [], 'no model is asked while AI assist is off');
   step(`suggestions are worked out after the analytics run (${ideas.items.length}, first: "${ideas.items[0].title}")`);
+
+  // --- reading existing posts again adds only what is new ------------------------------------
+  await outside({ title: 'Posted by hand today', caption: '', fileName: 'new.mp4', fileSize: 1000 });
+  await call('POST', `/api/accounts/${account.id}/import`);
+  await waitFor('the second read to start and finish', async () => (await accountNow()).earlierPosts === 4 && !(await accountNow()).importing);
+  withEarlier = await call('GET', `/api/projects/${project.id}/analytics`);
+  assert.equal(withEarlier.earlier[0].posts.length, 4, 'the new post was added; the posts ReelPilot made itself were not');
+  assert.equal(withEarlier.totals.posts, 4);
+  step('reading an account again adds only its new posts, never the ones ReelPilot posted');
 
   // --- warm-up before a post -------------------------------------------------------------------
   const warm = await call('POST', `/api/projects/${project.id}/campaigns`, {
@@ -300,6 +335,32 @@ try {
     return !['queued', 'uploading'].includes(post.status) && post;
   });
   step('the assistant posts only after approval; declining posts nothing; a dry run needs none');
+
+  // --- draft campaigns written from the analytics ------------------------------------------
+  // The model is the stand-in; shaping the drafts, making their videos and launching them is real.
+  await assert.rejects(call('POST', `/api/projects/${project.id}/drafts/generate`, { count: 3 }), /1, 5 or 10/);
+  await call('POST', `/api/projects/${project.id}/drafts/generate`, { count: 5 });
+  await assert.rejects(call('POST', `/api/projects/${project.id}/drafts/generate`, { count: 1 }), /already being written/);
+  const drafted = await waitFor('the drafts and their videos', async () => {
+    const d = await call('GET', `/api/projects/${project.id}/drafts`);
+    if (d.error) throw new Error(`drafts failed: ${d.error}`);
+    return !d.writing && d.drafts.length && d.drafts.every((x) => x.ready || x.videoStatus === 'failed') && d;
+  }, 180000);
+  assert.equal(drafted.drafts.length, 5);
+  assert.ok(drafted.drafts.every((x) => x.ready && x.why && x.accounts.length === 1 && x.accounts[0].id === account.id), JSON.stringify(drafted.drafts.map((x) => x.waitingOn)));
+  const madeFor = drafted.drafts.find((x) => x.kind === 'video' && x.scenes);
+  assert.ok(madeFor.videoId && madeFor.videoSeconds > 1, 'a video was made for the draft that came with scenes');
+  assert.match(madeFor.why, /An old|Posted by hand|views/, 'the idea names the earlier post it builds on');
+  const tidied = drafted.drafts.find((x) => /nothing to show/.test(x.name));
+  assert.equal(tidied.kind, 'text', 'an idea with no video and no scenes becomes a text post');
+  const textDraft = drafted.drafts.find((x) => x.name === 'A text-only check-in');
+  const launched = await call('POST', `/api/drafts/${textDraft.id}/launch`, {});
+  assert.equal((await finished(launched.postIds[0])).status, 'published');
+  const rehearsed = await call('POST', `/api/drafts/${madeFor.id}/launch`, { dryRun: true });
+  assert.equal((await finished(rehearsed.postIds[0])).status, 'dry_run_ok');
+  assert.equal((await call('GET', `/api/projects/${project.id}/drafts`)).drafts.length, 3, 'a launched draft leaves the list');
+  assert.equal((await call('DELETE', `/api/projects/${project.id}/drafts`)).removed, 3);
+  step('AI-written draft campaigns: 5 drafts from the analytics, a video made for one, launched with one click');
 
   // --- signed-out account ---------------------------------------------------------------
   fs.rmSync(profile, { recursive: true, force: true });

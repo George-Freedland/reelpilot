@@ -7,8 +7,8 @@ import { OPTIONS } from './config.js';
 import { emit } from './events.js';
 import * as llm from './llm.js';
 import { platforms } from './platforms/index.js';
-import { normalizeStoryboard, normalizeStyle, renderVideo, ANIMATIONS, FONTS, FORMATS } from './studio/render.js';
-import { addVideo, createCampaign, planCampaign, KIND_NAMES, slugify, videoFolder } from './library.js';
+import { normalizeStyle, ANIMATIONS, FONTS, FORMATS } from './studio/render.js';
+import { createCampaign, planCampaign, makeVideo, savedStyle, videoFolder, KIND_NAMES } from './library.js';
 import { currentSuggestions } from './insights.js';
 
 // The assistant on the Home page: a chat that works inside one project. It can
@@ -393,13 +393,6 @@ function raise(err) {
 // --- what each tool does ------------------------------------------------------------
 
 const projectOf = (chat) => get('SELECT * FROM projects WHERE id = ?', chat.project_id) || raise(new Error('This chat\'s project was deleted.'));
-const savedStyle = (project) => {
-  try {
-    return normalizeStyle({ brand: project.name, ...JSON.parse(project.style || '{}') });
-  } catch {
-    return normalizeStyle({ brand: project.name });
-  }
-};
 const int = (v, fallback, min, max) => Math.max(min, Math.min(max, Number.isFinite(Number(v)) ? Math.round(Number(v)) : fallback));
 const accountLine = (a) => ({
   id: a.id, platform: platforms[a.platform]?.name || a.platform, name: a.label, handle: a.handle || null,
@@ -437,27 +430,13 @@ const TOOL_RUNNERS = {
   },
 
   async create_video(chat, input, { id, signal }) {
-    const project = projectOf(chat);
-    const title = String(input.title || '').trim().slice(0, 300);
-    if (!title) throw new Error('The video needs a title.');
-    const dir = videoFolder(project);
-    const storyboard = normalizeStoryboard(input, { style: savedStyle(project), assetsDir: dir });
-
-    const stem = `${new Date().toISOString().slice(0, 10)}-${slugify(title)}`;
-    let file = path.join(dir, `${stem}.mp4`);
-    for (let n = 2; fs.existsSync(file); n += 1) file = path.join(dir, `${stem}-${n}.mp4`);
-
-    await renderVideo(storyboard, file, {
+    const { video, file, storyboard } = await makeVideo(projectOf(chat), input, {
       signal,
       onProgress: (fraction) => {
         progress.set(id, fraction);
         notify(chat, { toolId: id, progress: fraction });
       },
     });
-    const meta = { title, description: String(input.description || '').trim(), hashtags: String(input.hashtags || '').trim() };
-    // The text and the storyboard travel with the file, so the folder is useful on its own.
-    fs.writeFileSync(file.replace(/\.mp4$/, '.json'), `${JSON.stringify({ ...meta, storyboard: { format: input.format, style: input.style, scenes: input.scenes, audio: input.audio } }, null, 2)}\n`);
-    const video = await addVideo(project.id, file, path.basename(file), false, meta);
     return { videoId: video.id, title: video.title, file, seconds: Math.round(storyboard.duration * 10) / 10, scenes: storyboard.scenes.length, format: storyboard.format };
   },
 
@@ -495,7 +474,7 @@ const TOOL_RUNNERS = {
       posts: all(
         `SELECT x.id, x.status, x.platform, x.kind, x.dry_run, x.error, x.post_url, x.scheduled_at, x.finished_at, c.id AS campaign_id, c.name AS title, a.label
          FROM posts x JOIN campaigns c ON c.id = x.campaign_id JOIN accounts a ON a.id = x.account_id
-         WHERE x.project_id = ? ORDER BY x.id DESC LIMIT ?`, chat.project_id, int(input.limit, 20, 1, 100),
+         WHERE x.project_id = ? AND c.imported = 0 ORDER BY x.id DESC LIMIT ?`, chat.project_id, int(input.limit, 20, 1, 100),
       ).map((p) => ({
         postId: p.id, campaignId: p.campaign_id, campaign: p.title, format: KIND_NAMES[p.kind], where: `${platforms[p.platform]?.name || p.platform} (${p.label})`, status: p.status,
         dryRun: !!p.dry_run, error: p.error || undefined, link: p.post_url || undefined, scheduledAt: p.scheduled_at || undefined, finishedAt: p.finished_at || undefined,
@@ -504,12 +483,15 @@ const TOOL_RUNNERS = {
   },
 
   async get_analytics(chat) {
-    const rows = all(
-      `SELECT x.platform, c.id AS campaign_id, c.name AS title, m.views, m.likes, m.comments, m.shares
+    const every = all(
+      `SELECT x.platform, x.kind, x.title AS post_title, x.finished_at, c.imported, c.id AS campaign_id, c.name AS title, m.views, m.likes, m.comments, m.shares
        FROM posts x JOIN campaigns c ON c.id = x.campaign_id
        LEFT JOIN metrics m ON m.id = (SELECT MAX(id) FROM metrics WHERE post_id = x.id)
        WHERE x.project_id = ? AND x.status = 'published'`, chat.project_id,
     );
+    const rows = every.filter((r) => !r.imported);
+    // Posts that were on the accounts before ReelPilot, most viewed first.
+    const earlier = every.filter((r) => r.imported).sort((a, b) => (b.views || 0) - (a.views || 0));
     const tally = (list) => ({
       posts: list.length,
       ...Object.fromEntries(['views', 'likes', 'comments', 'shares'].map((k) => [k, list.reduce((n, r) => n + (r[k] || 0), 0)])),
@@ -522,8 +504,15 @@ const TOOL_RUNNERS = {
       totals: tally(rows),
       byPlatform: group('platform', (r) => platforms[r.platform]?.name || r.platform),
       byCampaign: group('campaign_id', (r) => r.title).sort((a, b) => b.views - a.views).slice(0, 30),
+      earlierPosts: earlier.length ? {
+        ...tally(earlier),
+        mostViewed: earlier.slice(0, 15).map((r) => ({
+          platform: platforms[r.platform]?.name || r.platform, format: KIND_NAMES[r.kind], text: r.post_title || undefined, postedAt: r.finished_at || undefined,
+          views: r.views, likes: r.likes, comments: r.comments,
+        })),
+      } : undefined,
       suggestions: (await currentSuggestions(chat.project_id))?.items || [],
-      note: rows.length ? undefined : 'Nothing has been published from this project yet.',
+      note: rows.length ? undefined : 'Nothing has been published from this project with ReelPilot yet.',
     };
   },
 };

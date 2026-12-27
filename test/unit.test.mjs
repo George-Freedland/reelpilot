@@ -241,3 +241,57 @@ test('suggestions come from the numbers', async () => {
   assert.ok(early.some((s) => s.title === 'Nothing has gone out for 14 days'));
   assert.ok(early.length <= 7);
 });
+
+test('earlier posts count towards the suggestions', async () => {
+  const { suggestionsFrom } = await import('../server/insights.js');
+  const old = (title, platform, views, kind = 'video') => ({
+    campaign_id: 99, campaign: 'Earlier posts', imported: 1, post_title: title, platform, kind, finished_at: null,
+    views, likes: 1, comments: 0, shares: 0, saves: 0, views_before: null, warmup_done_at: null,
+  });
+  const data = {
+    accounts: [{ platform: 'instagram', status: 'connected' }, { platform: 'x', status: 'connected' }],
+    lastOut: null,
+    posts: [old('The day we opened', 'instagram', 5000), old('Menu update', 'instagram', 400), old('Closed on Monday', 'instagram', 300), old('', 'x', 20, 'text'), old('A thread', 'x', 30, 'text')],
+  };
+  const out = suggestionsFrom(data);
+  const titles = out.map((s) => s.title);
+  assert.ok(titles.includes('Lead with Instagram'), titles.join(' | '));
+  assert.ok(titles.includes('Build on your top earlier post: "The day we opened"'), titles.join(' | '));
+  assert.ok(!titles.some((t) => /^Make another like/.test(t)), 'earlier posts are not campaigns');
+  assert.ok(!titles.includes('These are early signals'), 'five earlier posts are enough to say something');
+});
+
+test('a post date is read from its id where the platform encodes one', async () => {
+  const { dateOf } = await import('../server/platforms/instagram.js');
+  const { postDate } = await import('../server/platforms/util.js');
+  assert.match(dateOf('DhWiSV7A7hD'), /^2026-12-2\d/);
+  assert.equal(dateOf('not a code!'), null);
+  assert.equal(postDate(Number(BigInt('7420013311000000000') >> 32n) * 1000).slice(0, 10), '2024-09-29');
+  assert.equal(postDate(0), null);
+});
+
+test('an idea from the model becomes a draft only for accounts that can take it', async () => {
+  const { shapeDraft } = await import('../server/drafts.js');
+  const accounts = [{ id: 1, platform: 'instagram' }, { id: 2, platform: 'x' }, { id: 3, platform: 'tiktok' }];
+  const videos = [{ id: 7 }];
+  const idea = (extra) => ({ name: 'Idea', why: 'Because 900 views', format: 'video', platforms: [], title: 'Hook', description: 'Text', hashtags: '#a', videoId: null, scenes: [], ...extra });
+
+  const fromLibrary = shapeDraft(idea({ videoId: 7 }), accounts, videos);
+  assert.deepEqual([fromLibrary.kind, fromLibrary.videoId, fromLibrary.storyboard, fromLibrary.accountIds], ['video', 7, null, [1, 2, 3]]);
+
+  const used = new Set([7]);
+  const made = shapeDraft(idea({ videoId: 7, scenes: [{ headline: 'One *thing*', bullets: ['a', '', 'b'] }, { headline: '' }] }), accounts, videos, used);
+  assert.equal(made.videoId, null, 'a library video is used by one draft only');
+  assert.deepEqual(made.storyboard.scenes.map((s) => [s.headline, s.bullets]), [['One *thing*', ['a', 'b']]]);
+
+  const text = shapeDraft(idea({ format: 'text', platforms: ['x', 'instagram'], videoId: 7 }), accounts, videos);
+  assert.deepEqual([text.kind, text.videoId, text.accountIds], ['text', null, [2]], 'text goes only where text is taken');
+
+  const picture = shapeDraft(idea({ format: 'picture', videoId: 7, platforms: ['tiktok'] }), accounts, videos);
+  assert.deepEqual([picture.kind, picture.accountIds], ['image', [1, 2]], 'TikTok takes no pictures, so the other accounts get it');
+
+  const nothingToShow = shapeDraft(idea({ videoId: 404 }), accounts, videos);
+  assert.deepEqual([nothingToShow.kind, nothingToShow.accountIds], ['text', [2]]);
+  assert.equal(shapeDraft(idea({ format: 'text' }), [{ id: 1, platform: 'instagram' }], videos), null, 'no account takes it: no draft');
+  assert.equal(shapeDraft(idea({ title: '', description: '' }), accounts, videos), null);
+});

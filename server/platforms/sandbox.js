@@ -1,5 +1,5 @@
 import { BASE_URL } from '../config.js';
-import { countsFromText, clickInViewport } from './util.js';
+import { countsFromText, clickInViewport, listTiles, uniquePosts, tileTitle } from './util.js';
 
 // A pretend social network served by ReelPilot itself (see sandbox-site.js).
 // It behaves like the real ones (sign-in cookie, file chooser, upload wait,
@@ -51,5 +51,16 @@ export default {
     await page.goto(post.post_url, { waitUntil: 'domcontentloaded' });
     const text = await page.locator('[data-test="stats"]').innerText({ timeout: 8000 });
     return countsFromText(text, { views: 'views', likes: 'likes', comments: 'comments', shares: 'shares' });
+  },
+
+  postKey: (url) => /\/p\/(\d+)/.exec(url || '')?.[1] || url,
+
+  /** The posts listed on the signed-in handle's home page. */
+  async existing(page, account, { limit = 30 } = {}) {
+    const rows = await listTiles(page, `${SITE}/`, 'a[href*="/sandbox/p/"]', limit);
+    return uniquePosts(rows.map((r) => {
+      const id = /\/p\/(\d+)/.exec(r.href)?.[1];
+      return id ? { key: id, url: `${SITE}/p/${id}`, kind: r.label === 'text' ? 'text' : r.label === 'image' ? 'image' : 'video', title: tileTitle(r.text), postedAt: r.time } : null;
+    }), limit);
   },
 };

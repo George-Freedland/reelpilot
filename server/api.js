@@ -17,6 +17,7 @@ import * as llm from './llm.js';
 import * as assistant from './assistant.js';
 import { addVideo, createCampaign, defaultPictureAt, expandHome, videoFolderPath } from './library.js';
 import { currentSuggestions } from './insights.js';
+import * as drafts from './drafts.js';
 
 export const api = express.Router();
 api.use(requireUser);
@@ -32,6 +33,7 @@ const account = owned('accounts');
 const video = owned('videos');
 const post = owned('posts');
 const campaign = owned('campaigns');
+const draft = owned('drafts');
 
 function raise(err) {
   throw err;
@@ -52,7 +54,7 @@ api.get('/projects', (req, res) => {
       `SELECT p.*,
         (SELECT COUNT(*) FROM accounts a WHERE a.project_id = p.id) AS accounts,
         (SELECT COUNT(*) FROM videos v WHERE v.project_id = p.id) AS videos,
-        (SELECT COUNT(*) FROM posts x WHERE x.project_id = p.id AND x.status = 'published') AS published
+        (SELECT COUNT(*) FROM posts x JOIN campaigns c ON c.id = x.campaign_id WHERE x.project_id = p.id AND c.imported = 0 AND x.status = 'published') AS published
        FROM projects p WHERE p.user_id = ? ORDER BY p.name COLLATE NOCASE`,
       req.user.id,
     ).map((p) => ({ ...p, videoFolder: videoFolderPath(p), system: undefined })),
@@ -107,7 +109,15 @@ api.delete('/projects/:projectId', (req, res) => {
 
 // --- accounts -----------------------------------------------------------------
 
-const publicAccount = (a) => ({ ...a, connecting: worker.connecting.has(a.id) });
+const publicAccount = (a) => ({
+  ...a,
+  connecting: worker.connecting.has(a.id),
+  // Posts that were on the account before ReelPilot: whether they can be read in, how far that is, how many there are.
+  canImport: !!platforms[a.platform]?.existing,
+  importing: worker.importing.get(a.id) || null,
+  importNote: worker.importNotes.get(a.id) || null,
+  earlierPosts: get('SELECT COUNT(*) AS n FROM posts x JOIN campaigns c ON c.id = x.campaign_id WHERE c.imported = 1 AND x.account_id = ?', a.id).n,
+});
 
 api.get('/projects/:projectId/accounts', (req, res) => {
   const p = project(req);
@@ -121,8 +131,8 @@ api.post('/projects/:projectId/accounts', (req, res) => {
   const handle = str(req.body.handle, 80) || null;
   const label = str(req.body.label, 80) || handle || `${platform.name} account`;
   const { lastInsertRowid } = run(
-    'INSERT INTO accounts (project_id, platform, label, handle, start_url) VALUES (?, ?, ?, ?, ?)',
-    p.id, platform.id, label, handle, cleanUrl(req.body.startUrl),
+    'INSERT INTO accounts (project_id, platform, label, handle, start_url, import_existing) VALUES (?, ?, ?, ?, ?, ?)',
+    p.id, platform.id, label, handle, cleanUrl(req.body.startUrl), req.body.importExisting && platform.existing ? 1 : 0,
   );
   res.json({ account: publicAccount(get('SELECT * FROM accounts WHERE id = ?', lastInsertRowid)) });
 });
@@ -144,9 +154,32 @@ api.delete('/accounts/:id', async (req, res) => {
   if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status = 'uploading'`, a.id)) {
     throw bad('An upload is running on this account. Cancel it first.');
   }
+  if (worker.importing.has(a.id)) throw bad('This account\'s existing posts are being read. Wait for that to finish.');
   await worker.cancelConnect(a.id);
+  run('DELETE FROM campaigns WHERE imported = 1 AND account_id = ?', a.id);
   run('DELETE FROM accounts WHERE id = ?', a.id);
   removeProfile(a.id);
+  res.json({ ok: true });
+});
+
+// Reads the posts already on the account's profile into analytics (again later: only the new ones).
+api.post('/accounts/:id/import', (req, res) => {
+  const a = account(req);
+  if (!platforms[a.platform]?.existing) throw bad(`${platforms[a.platform]?.name || a.platform} posts cannot be read in.`);
+  if (a.status !== 'connected') throw bad('Connect the account first.');
+  if (worker.connecting.has(a.id)) throw bad('Finish signing in first.');
+  if (get(`SELECT 1 FROM posts WHERE account_id = ? AND status = 'uploading'`, a.id)) throw bad('This account is posting right now. Try again when it is done.');
+  run('UPDATE accounts SET import_existing = 1 WHERE id = ?', a.id);
+  res.json({ started: worker.importExisting(a) });
+});
+
+// Takes the account's earlier posts out of analytics again. Nothing changes on the platform.
+api.delete('/accounts/:id/import', (req, res) => {
+  const a = account(req);
+  if (worker.importing.has(a.id)) throw bad('These posts are being read right now. Wait for that to finish.');
+  run('DELETE FROM campaigns WHERE imported = 1 AND account_id = ?', a.id);
+  run('UPDATE accounts SET import_existing = 0, imported_at = NULL WHERE id = ?', a.id);
+  emit(req.user.id, 'changed', { kind: 'metrics', id: 0 });
   res.json({ ok: true });
 });
 
@@ -354,10 +387,10 @@ const totals = (rows) => ({
 
 /** A project's campaigns, newest first, each with its posts and the latest numbers. */
 function campaignTree(projectId, where = '') {
-  const posts = all(`${POST_SELECT} WHERE x.project_id = ? ${where} ORDER BY x.id`, projectId);
+  const posts = all(`${POST_SELECT} WHERE x.project_id = ? AND c.imported = 0 ${where} ORDER BY x.id`, projectId);
   return all(
     `SELECT c.*, v.has_thumb, v.original_name, v.duration FROM campaigns c LEFT JOIN videos v ON v.id = c.video_id
-     WHERE c.project_id = ? ORDER BY c.id DESC LIMIT 300`, projectId,
+     WHERE c.project_id = ? AND c.imported = 0 ORDER BY c.id DESC LIMIT 300`, projectId,
   ).map((c) => {
     const mine = posts.filter((x) => x.campaign_id === c.id);
     return { ...c, has_thumb: c.has_thumb || 0, posts: mine, totals: totals(mine.filter((x) => x.status === 'published')) };
@@ -377,7 +410,55 @@ api.post('/projects/:projectId/campaigns', async (req, res) => {
     targets: b.targets, accountIds: b.accountIds, kind: b.kind, dryRun: b.dryRun, scheduledAt: b.scheduledAt,
     warmupMinutes: b.warmupMinutes, warmupLikes: b.warmupLikes,
   });
+  // Started from a draft that was opened in the form: the draft has done its job.
+  if (b.draftId && get('SELECT 1 FROM drafts WHERE id = ? AND project_id = ?', Number(b.draftId), p.id)) {
+    run('DELETE FROM drafts WHERE id = ?', Number(b.draftId));
+    emit(req.user.id, 'changed', { kind: 'draft', id: 0 });
+  }
   res.json({ campaignId: out.campaignId, postIds: out.postIds });
+});
+
+// --- drafts: campaigns written from the analytics, waiting to be launched --------
+
+api.get('/projects/:projectId/drafts', (req, res) => {
+  const p = project(req);
+  res.json({ drafts: drafts.draftsOf(p.id), ...drafts.draftState(p.id), counts: drafts.DRAFT_COUNTS });
+});
+
+api.post('/projects/:projectId/drafts/generate', (req, res) => {
+  const p = project(req);
+  try {
+    drafts.generateDrafts(p, Number(req.body.count));
+  } catch (err) {
+    if (err instanceof llm.AiUnavailable) throw bad(`${err.message} Writing campaigns runs on your own Anthropic API key.`);
+    throw err;
+  }
+  res.json({ started: true });
+});
+
+api.post('/drafts/:id/launch', async (req, res) => {
+  const d = draft(req);
+  const out = await drafts.launchDraft(project(req, d.project_id), d, { dryRun: !!req.body.dryRun });
+  res.json({ campaignId: out.campaignId, postIds: out.postIds });
+});
+
+api.post('/drafts/:id/video', (req, res) => {
+  drafts.retryVideo(draft(req));
+  res.json({ ok: true });
+});
+
+api.delete('/drafts/:id', (req, res) => {
+  const d = draft(req);
+  run('DELETE FROM drafts WHERE id = ?', d.id);
+  emit(req.user.id, 'changed', { kind: 'draft', id: 0 });
+  res.json({ ok: true });
+});
+
+api.delete('/projects/:projectId/drafts', (req, res) => {
+  const p = project(req);
+  const { changes } = run('DELETE FROM drafts WHERE project_id = ?', p.id);
+  emit(req.user.id, 'changed', { kind: 'draft', id: 0 });
+  res.json({ removed: changes });
 });
 
 api.get('/campaigns/:id/picture', (req, res) => {
@@ -428,7 +509,7 @@ api.delete('/campaigns/:id', (req, res) => {
 
 api.get('/projects/:projectId/posts', (req, res) => {
   const p = project(req);
-  res.json({ posts: all(`${POST_SELECT} WHERE x.project_id = ? ORDER BY x.id DESC LIMIT 500`, p.id) });
+  res.json({ posts: all(`${POST_SELECT} WHERE x.project_id = ? AND c.imported = 0 ORDER BY x.id DESC LIMIT 500`, p.id) });
 });
 
 api.get('/posts/:id', (req, res) => {
@@ -505,7 +586,14 @@ api.post('/projects/:projectId/metrics', (req, res) => {
 
 api.get('/projects/:projectId/analytics', async (req, res) => {
   const p = project(req);
-  const posts = all(`${POST_SELECT} WHERE x.project_id = ? AND x.status = 'published' ORDER BY x.finished_at DESC`, p.id);
+  const posts = all(`${POST_SELECT} WHERE x.project_id = ? AND c.imported = 0 AND x.status = 'published' ORDER BY x.finished_at DESC`, p.id);
+
+  // Posts that were on the accounts before ReelPilot, account by account, most viewed first.
+  const earlierPosts = all(`${POST_SELECT} WHERE x.project_id = ? AND c.imported = 1 ORDER BY COALESCE(m.views, -1) DESC, x.id`, p.id);
+  const earlier = all('SELECT * FROM accounts WHERE project_id = ? ORDER BY platform, id', p.id)
+    .map((a) => ({ account: publicAccount(a), posts: earlierPosts.filter((x) => x.account_id === a.id) }))
+    .filter((g) => g.posts.length || g.account.importing)
+    .map((g) => ({ ...g, totals: totals(g.posts) }));
 
   const byPlatform = Object.keys(platforms)
     .map((id) => ({ platform: id, ...totals(posts.filter((x) => x.platform === id)) }))
@@ -518,7 +606,8 @@ api.get('/projects/:projectId/analytics', async (req, res) => {
   // Hourly points while the history is under three days old, daily after that.
   const history = all(
     `SELECT m.post_id, m.captured_at, m.views, m.likes FROM metrics m
-     JOIN posts x ON x.id = m.post_id WHERE x.project_id = ? AND x.status = 'published' ORDER BY m.id`, p.id,
+     JOIN posts x ON x.id = m.post_id JOIN campaigns c ON c.id = x.campaign_id
+     WHERE x.project_id = ? AND c.imported = 0 AND x.status = 'published' ORDER BY m.id`, p.id,
   );
   const hourly = history.length > 0 && Date.now() - new Date(history[0].captured_at).getTime() < 72 * 3.6e6;
   const bucket = (h) => h.captured_at.slice(0, hourly ? 13 : 10);
@@ -534,6 +623,7 @@ api.get('/projects/:projectId/analytics', async (req, res) => {
 
   res.json({
     totals: totals(posts), byPlatform, campaigns, timeline: timeline.slice(-90), schedule: worker.metricsSchedule(req.user.id),
+    earlier, earlierEveryDays: worker.EARLIER_EVERY_DAYS,
     suggestions: await currentSuggestions(p.id),
   });
 });

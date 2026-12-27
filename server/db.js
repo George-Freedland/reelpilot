@@ -307,6 +307,36 @@ CREATE TABLE IF NOT EXISTS suggestions (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );`);
 
+// Posts that were already on an account before ReelPilot: they sit in one hidden
+// "earlier posts" campaign per account, so their numbers are collected like any other post.
+addColumn('campaigns', 'imported', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('campaigns', 'account_id', 'INTEGER');
+addColumn('accounts', 'import_existing', 'INTEGER NOT NULL DEFAULT 0');   // read them in once the account is connected
+addColumn('accounts', 'imported_at', 'TEXT');
+
+// Campaigns that are written but not started: each one is launched (or removed) by the person.
+db.exec(`
+CREATE TABLE IF NOT EXISTS drafts (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  why TEXT NOT NULL DEFAULT '',                 -- the numbers this idea is based on
+  kind TEXT NOT NULL DEFAULT 'video',           -- video | image | text
+  video_id INTEGER REFERENCES videos(id) ON DELETE SET NULL,
+  title TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  hashtags TEXT NOT NULL DEFAULT '',
+  account_ids TEXT NOT NULL DEFAULT '[]',       -- JSON: the accounts it would go to
+  storyboard TEXT,                              -- JSON: the scenes of a video made for this draft
+  video_status TEXT NOT NULL DEFAULT '',        -- '' | waiting | rendering | ready | failed
+  video_error TEXT,
+  source TEXT NOT NULL DEFAULT 'ai',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS drafts_project ON drafts(project_id);`);
+// A video that was being made for a draft when the server stopped is made again on request.
+db.prepare(`UPDATE drafts SET video_status = 'failed', video_error = 'The server stopped while this video was being made.' WHERE video_status IN ('waiting', 'rendering')`).run();
+
 // A chat that was mid-reply when the server stopped goes back to waiting for you.
 db.prepare(`UPDATE chats SET status = 'idle' WHERE status = 'running'`).run();
 

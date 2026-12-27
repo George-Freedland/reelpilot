@@ -9,6 +9,36 @@ const call = (name, input, text) => reply([
   { type: 'tool_use', id: `toolu_standin_${Date.now()}_${n += 1}`, name, input },
 ], 'tool_use');
 
+/**
+ * Stands in for the model that writes draft campaigns: one idea per format the
+ * accounts take, built from the facts it is given the way a model would use them.
+ */
+export async function campaigns(facts, count) {
+  await new Promise((r) => setTimeout(r, 600)); // a model takes a moment
+  const takes = (format) => facts.accounts.some((a) => a.takes.includes(format));
+  const top = facts.earlierPosts?.mostViewed?.[0];
+  const unused = facts.libraryVideos.find((v) => !v.timesPosted);
+  const ideas = [
+    takes('video') && {
+      name: 'Follow up the top post', why: top ? `Your earlier post "${top.text}" has ${top.views} views, the most of ${facts.earlierPosts.count}.` : 'No numbers yet; this shows what a first video does.',
+      format: 'video', platforms: facts.accounts.map((a) => a.platform), title: 'What we learned from our best post', description: 'Three things that worked. Which one surprised you?',
+      hashtags: '#standin #test', videoId: null,
+      scenes: [{ kicker: facts.project, headline: 'What *worked*', body: '', bullets: [], seconds: 1 }, { kicker: '', headline: 'Try it *today*', body: '', bullets: ['One', 'Two'], seconds: 1 }],
+    },
+    takes('text') && {
+      name: 'A text-only check-in', why: 'Nothing has gone out as text yet, so this shows whether the audience reads as well as watches.',
+      format: 'text', platforms: [], title: 'A quick question for you', description: 'What should we post more of?', hashtags: '#standin', videoId: null, scenes: [],
+    },
+    takes('video') && unused && {
+      name: 'Use the video that is waiting', why: `"${unused.title}" is in the library and has not been posted.`,
+      format: 'video', platforms: [], title: unused.title, description: 'Fresh from the library.', hashtags: '#standin', videoId: unused.videoId, scenes: [],
+    },
+    // A model can get things wrong: a platform that is not connected and a video that is not in the library.
+    { name: 'An idea with nothing to show', why: 'Checks that a bad answer is tidied.', format: 'picture', platforms: ['nowhere'], title: 'Falls back to text', description: 'No video and no scenes were given.', hashtags: '', videoId: 999999, scenes: [] },
+  ].filter(Boolean);
+  return Array.from({ length: count }, (_, i) => ({ ...ideas[i % ideas.length], name: `${ideas[i % ideas.length].name}${i >= ideas.length ? ` ${i + 1}` : ''}` }));
+}
+
 export default async function standIn({ messages }) {
   const asked = messages.findLastIndex((m) => m.role === 'user' && m.content.some((b) => b.type === 'text'));
   const text = messages[asked].content.find((b) => b.type === 'text').text.toLowerCase();

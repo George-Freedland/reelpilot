@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, profileLinks, newPostLink, clickInViewport } from './util.js';
+import { parseCount, profileLinks, newPostLink, clickInViewport, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
   id: 'tiktok',
@@ -152,6 +152,32 @@ export default {
       return out;
     });
     return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, parseCount(v)]));
+  },
+
+  postKey: (url) => videoId(url || ''),
+
+  /** The videos already on the profile. A TikTok video id starts with the time it was posted. */
+  async existing(page, account, { limit = 30 } = {}) {
+    if (!account.handle) return [];
+    const rows = await listTiles(page, profilePage(account.handle), VIDEO_LINK, limit);
+    if (!rows.length && await page.getByText('Something went wrong').count().catch(() => 0)) {
+      // The profile shows this both for an account with no videos and when TikTok will not
+      // list them. The account's own content page says which of the two it is.
+      await page.goto('https://www.tiktok.com/tiktokstudio/content', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const empty = await page.getByText('No posts yet').first().waitFor({ timeout: 15000 }).then(() => true, () => false);
+      if (!empty) throw new Error('TikTok would not list this account\'s videos just now. Try again later.');
+    }
+    return uniquePosts(rows.map((r) => {
+      const id = /\/video\/(\d+)/.exec(r.href)?.[1];
+      if (!id) return null;
+      return {
+        key: id,
+        url: r.href.split('?')[0],
+        kind: 'video',
+        title: tileTitle(r.alt, r.label),
+        postedAt: postDate(Number(BigInt(id) >> 32n) * 1000),
+      };
+    }), limit);
   },
 
 };

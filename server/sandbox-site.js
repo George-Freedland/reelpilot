@@ -76,7 +76,8 @@ sandboxSite.use((req, res, next) => (me(req) ? next() : res.redirect('/sandbox/l
 sandboxSite.get('/', (req, res) => {
   const posts = all('SELECT * FROM sandbox_posts WHERE handle = ? ORDER BY id DESC LIMIT 50', me(req));
   res.send(page('Home', `<h2>Your posts</h2>${posts.map((p) => `<div class="card">
-      <a href="/sandbox/p/${p.id}"><b>${esc(p.title || p.file_name)}</b></a>
+      <article><a href="/sandbox/p/${p.id}" title="${p.file_name ? (/\.(jpe?g|png|webp)$/i.test(p.file_name) ? 'image' : 'video') : 'text'}"><b>${esc(p.title || p.file_name || p.caption.slice(0, 60))}</b></a>
+      <time datetime="${esc(p.created_at)}"></time></article>
       <div class="muted">${statLine(stats(p))}</div></div>`).join('') || '<p class="muted">Nothing posted yet.</p>'}
     <p><a href="/sandbox/logout">Sign out</a></p>`, me(req)));
 });

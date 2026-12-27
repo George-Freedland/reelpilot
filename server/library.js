@@ -8,6 +8,7 @@ import { platforms } from './platforms/index.js';
 import { compose } from './captions.js';
 import { probe, makeThumb, makePicture, picturePath } from './media.js';
 import * as worker from './worker.js';
+import { normalizeStoryboard, normalizeStyle, renderVideo } from './studio/render.js';
 
 // Things both the HTTP API and the assistant do to a project: add a video to
 // its library, start a campaign, find its video folder.
@@ -43,6 +44,38 @@ export async function addVideo(projectId, filePath, originalName, managed, meta 
     run('UPDATE videos SET has_thumb = 1 WHERE id = ?', lastInsertRowid);
   }
   return get('SELECT * FROM videos WHERE id = ?', lastInsertRowid);
+}
+
+/** The look saved for videos made in this project. */
+export const savedStyle = (project) => {
+  try {
+    return normalizeStyle({ brand: project.name, ...JSON.parse(project.style || '{}') });
+  } catch {
+    return normalizeStyle({ brand: project.name });
+  }
+};
+
+/**
+ * Renders a storyboard of text scenes into an MP4 in the project's video folder
+ * and adds it to the library. `input` has title, description, hashtags, format,
+ * scenes, style and audio.
+ */
+export async function makeVideo(project, input, { signal, onProgress } = {}) {
+  const title = str(input.title, 300);
+  if (!title) throw new Error('The video needs a title.');
+  const dir = videoFolder(project);
+  const storyboard = normalizeStoryboard(input, { style: savedStyle(project), assetsDir: dir });
+
+  const stem = `${new Date().toISOString().slice(0, 10)}-${slugify(title)}`;
+  let file = path.join(dir, `${stem}.mp4`);
+  for (let n = 2; fs.existsSync(file); n += 1) file = path.join(dir, `${stem}-${n}.mp4`);
+
+  await renderVideo(storyboard, file, { signal, onProgress });
+  const meta = { title, description: str(input.description), hashtags: str(input.hashtags, 1000) };
+  // The text and the storyboard travel with the file, so the folder is useful on its own.
+  fs.writeFileSync(file.replace(/\.mp4$/, '.json'), `${JSON.stringify({ ...meta, storyboard: { format: input.format, style: input.style, scenes: input.scenes, audio: input.audio } }, null, 2)}\n`);
+  const video = await addVideo(project.id, file, path.basename(file), false, meta);
+  return { video, file, storyboard };
 }
 
 export const KIND_NAMES = { video: 'video', image: 'picture', text: 'text-only' };

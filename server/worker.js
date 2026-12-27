@@ -91,6 +91,9 @@ export function connectAccount(account) {
     .finally(() => {
       if (connecting.get(account.id) === token) connecting.delete(account.id);
       emit(userId, 'changed', { kind: 'account', id: account.id });
+      // The account was added with "include existing posts": read them in now that it is signed in.
+      const fresh = get('SELECT * FROM accounts WHERE id = ?', account.id);
+      if (fresh?.status === 'connected' && fresh.import_existing && !fresh.imported_at) importExisting(fresh);
     });
 }
 
@@ -118,6 +121,89 @@ export async function checkAccount(account) {
   run('UPDATE accounts SET status = ?, last_checked_at = ? WHERE id = ?', ok ? 'connected' : 'needs_login', now(), account.id);
   emit(ownerOfAccount(account.id), 'changed', { kind: 'account', id: account.id });
   return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Posts that were already on the account
+// ---------------------------------------------------------------------------
+
+export const IMPORT_LIMIT = 30;
+export const importing = new Map(); // accountId -> what is happening, in words
+export const importNotes = new Map(); // accountId -> how the last read ended, when there is something to say
+
+/** The hidden campaign that holds one account's earlier posts. */
+function earlierCampaign(account) {
+  const found = get('SELECT id FROM campaigns WHERE imported = 1 AND account_id = ?', account.id);
+  if (found) return found.id;
+  return Number(run(
+    'INSERT INTO campaigns (project_id, name, imported, account_id) VALUES (?, ?, 1, ?)',
+    account.project_id, `Earlier posts on ${platforms[account.platform].name}`, account.id,
+  ).lastInsertRowid);
+}
+
+/**
+ * Reads the posts already on an account's profile (the newest `limit`), adds the
+ * ones ReelPilot does not know yet, and reads their numbers. Runs in the
+ * background; `importing` says how far it is. Nothing is changed on the platform.
+ */
+export function importExisting(account, { limit = IMPORT_LIMIT } = {}) {
+  const platform = platforms[account.platform];
+  if (!platform?.existing || importing.has(account.id) || connecting.has(account.id)) return false;
+  const userId = ownerOfAccount(account.id);
+  const say = (text) => {
+    importing.set(account.id, text);
+    emit(userId, 'changed', { kind: 'account', id: account.id });
+  };
+  importNotes.delete(account.id);
+  say('Looking at the profile');
+  (async () => {
+    const items = await withBrowser(account.id, { headless: OPTIONS.headlessMetrics && !platform.needsWindow }, async (session) => {
+      if (!(await isSignedIn(session.context, platform))) throw new NeedsLogin();
+      const page = await session.page();
+      if (!account.handle && platform.detectHandle) {
+        const handle = await platform.detectHandle(page).catch(() => null);
+        if (handle) {
+          account.handle = handle;
+          run('UPDATE accounts SET handle = ? WHERE id = ?', handle, account.id);
+        }
+      }
+      return platform.existing(page, account, { limit });
+    });
+    if (!get('SELECT 1 FROM accounts WHERE id = ?', account.id)) return; // removed meanwhile
+    const known = new Set(all('SELECT post_url FROM posts WHERE account_id = ? AND post_url IS NOT NULL', account.id).map((r) => platform.postKey(r.post_url)));
+    const fresh = items.filter((item) => item.url && !known.has(item.key));
+    if (!items.length) importNotes.set(account.id, `No posts were found on this ${platform.name} profile.`);
+    else if (!fresh.length) importNotes.set(account.id, 'No newer posts were found.');
+    const ids = [];
+    if (fresh.length) {
+      const campaignId = earlierCampaign(account);
+      for (const item of fresh) {
+        ids.push(Number(run(
+          `INSERT INTO posts (campaign_id, project_id, account_id, platform, kind, title, status, post_url, finished_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?)`,
+          campaignId, account.project_id, account.id, account.platform, item.kind || 'video', item.title || '', item.url, item.postedAt || null,
+        ).lastInsertRowid));
+      }
+    }
+    run('UPDATE accounts SET imported_at = ? WHERE id = ?', now(), account.id);
+    let read = 0;
+    if (ids.length) say(`Reading numbers: 0 of ${ids.length}`);
+    await refreshMetrics(ids, { onEach: () => say(`Reading numbers: ${read += 1} of ${ids.length}`) });
+  })()
+    .catch((err) => {
+      if (err instanceof NeedsLogin) {
+        run(`UPDATE accounts SET status = 'needs_login' WHERE id = ?`, account.id);
+      } else {
+        console.error(`[import ${account.id}]`, err.message);
+        importNotes.set(account.id, `The existing posts could not be read: ${String(err.message).split('\n')[0].slice(0, 160)}`);
+      }
+    })
+    .finally(() => {
+      importing.delete(account.id);
+      emit(userId, 'changed', { kind: 'account', id: account.id });
+      emit(userId, 'changed', { kind: 'metrics', id: 0 });
+    });
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +426,7 @@ export async function cancelPost(postId) {
 const refreshing = new Set(); // postIds
 
 /** Reads fresh numbers for the given posts, one browser per account. */
-export async function refreshMetrics(postIds) {
+export async function refreshMetrics(postIds, { onEach } = {}) {
   const posts = postIds
     .map((id) => get(
       `SELECT p.*, pr.user_id FROM posts p JOIN projects pr ON pr.id = p.project_id
@@ -364,7 +450,10 @@ export async function refreshMetrics(postIds) {
         let metrics = null;
         let source = 'page';
         try {
-          metrics = clean(await platform.metrics(page, post, account));
+          const raw = await platform.metrics(page, post, account);
+          // A post that was on the account before ReelPilot gets its date from its own page when the profile did not show one.
+          if (raw?.postedAt && !post.finished_at) run('UPDATE posts SET finished_at = ? WHERE id = ?', raw.postedAt, post.id);
+          metrics = clean(raw);
           if (!hasAnyMetric(metrics)) {
             // The scripted reader found nothing; let the model read the page text if AI is on.
             const user = get('SELECT ai_enabled FROM users WHERE id = ?', post.user_id);
@@ -385,6 +474,7 @@ export async function refreshMetrics(postIds) {
         }
         run('UPDATE posts SET metrics_checked_at = ? WHERE id = ?', now(), post.id);
         emit(post.user_id, 'changed', { kind: 'metrics', id: post.id });
+        onEach?.(post);
       }
     }).catch((err) => console.error(`[metrics account ${accountId}]`, err.message))
       .finally(() => group.forEach((p) => refreshing.delete(p.id)))));
@@ -397,6 +487,7 @@ export async function refreshMetrics(postIds) {
 }
 
 export const METRICS_INTERVALS = [0, 1, 12, 24];
+export const EARLIER_EVERY_DAYS = 7;
 
 /** When analytics were last collected for this person, and when they are next due. */
 export function metricsSchedule(userId) {
@@ -408,10 +499,13 @@ export function metricsSchedule(userId) {
 
 /** Collects analytics now for every published post of one person. */
 export function collectMetrics(userId, projectId = null) {
+  // Posts from before ReelPilot change slowly, so they are read again once a week, not on every run.
+  const weekAgo = new Date(Date.now() - EARLIER_EVERY_DAYS * 86.4e6).toISOString();
   const ids = all(
-    `SELECT p.id FROM posts p JOIN projects pr ON pr.id = p.project_id
-     WHERE pr.user_id = ? AND p.status = 'published' AND p.post_url IS NOT NULL ${projectId ? 'AND p.project_id = ?' : ''}`,
-    ...(projectId ? [userId, projectId] : [userId]),
+    `SELECT p.id FROM posts p JOIN projects pr ON pr.id = p.project_id JOIN campaigns c ON c.id = p.campaign_id
+     WHERE pr.user_id = ? AND p.status = 'published' AND p.post_url IS NOT NULL
+       AND (c.imported = 0 OR p.metrics_checked_at IS NULL OR p.metrics_checked_at < ?) ${projectId ? 'AND p.project_id = ?' : ''}`,
+    ...(projectId ? [userId, weekAgo, projectId] : [userId, weekAgo]),
   ).map((r) => r.id);
   if (!projectId) run('UPDATE users SET metrics_ran_at = ? WHERE id = ?', now(), userId);
   emit(userId, 'changed', { kind: 'metrics', id: 0 });

@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { parseCount, clickInViewport } from './util.js';
+import { parseCount, clickInViewport, listTiles, uniquePosts, tileTitle } from './util.js';
 
 export default {
   id: 'youtube',
@@ -104,19 +104,46 @@ export default {
         || /"likeCount":"?(\d+)/.exec(html);
       const comments = /"commentCount":\{"simpleText":"([\d.,KMB]+)"/.exec(html)
         || /"engagementPanelCommentCount[^}]*?"simpleText":"([\d.,KMB]+)"/.exec(html);
+      const micro = window.ytInitialPlayerResponse?.microformat?.playerMicroformatRenderer;
       return {
         views: d?.viewCount ?? (/"viewCount":"(\d+)"/.exec(html)?.[1] ?? null),
         likes: likeLabel?.[1] ?? null,
         comments: comments?.[1] ?? null,
+        postedAt: micro?.publishDate || micro?.uploadDate || /"(?:publishDate|uploadDate)":"([^"]+)"/.exec(html)?.[1] || null,
       };
     }).then((raw) => ({
       views: parseCount(raw.views),
       likes: parseCount(raw.likes),
       comments: parseCount(raw.comments),
+      // Used for posts that were on the channel before ReelPilot, whose date is not known otherwise.
+      postedAt: raw.postedAt && !Number.isNaN(new Date(raw.postedAt).getTime()) ? new Date(raw.postedAt).toISOString() : null,
     }));
   },
 
+  postKey: (url) => videoKey(url || ''),
+
+  /** What is already on the channel: its Shorts and its longer videos, newest first on each tab. */
+  async existing(page, account, { limit = 30 } = {}) {
+    const handle = account.handle?.trim();
+    if (!handle) return [];
+    const base = `https://www.youtube.com/${handle.startsWith('@') ? handle : `@${handle}`}`;
+    const shorts = await listTiles(page, `${base}/shorts`, 'a[href*="/shorts/"]', limit);
+    const videos = await listTiles(page, `${base}/videos`, 'a#video-title-link, a#video-title, ytd-rich-item-renderer a[href*="/watch?v="]', limit);
+    const rows = [...shorts.map((r) => ({ ...r, short: true })), ...videos];
+    // A tile has two links (the picture and the title); the one with words is kept.
+    const titled = new Map();
+    for (const r of rows) {
+      const id = videoKey(r.href);
+      if (!id || id === r.href) continue;
+      const title = tileTitle(r.label, r.text.replace(/\s*\d[\d.,]*\s*[KMB]?\s*views?.*$/i, ''));
+      if (!titled.has(id) || (!titled.get(id).title && title)) titled.set(id, { key: id, url: `https://www.youtube.com/watch?v=${id}`, kind: 'video', title, postedAt: null });
+    }
+    return uniquePosts([...titled.values()], limit);
+  },
+
 };
+
+const videoKey = (url) => /(?:youtu\.be\/|shorts\/|[?&]v=)([\w-]{6,})/.exec(url)?.[1] || url;
 
 function normalize(link) {
   const url = link.startsWith('http') ? link : `https://${link.replace(/^\/\//, '')}`;

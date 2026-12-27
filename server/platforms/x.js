@@ -1,5 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
-import { countsFromText, profileLinks, newPostLink } from './util.js';
+import { countsFromText, profileLinks, newPostLink, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
   id: 'x',
@@ -97,5 +97,27 @@ export default {
     return countsFromText(label, {
       views: 'views?', likes: 'likes?', comments: 'repl(?:y|ies)', shares: 'reposts?', saves: 'bookmarks?',
     });
+  },
+
+  postKey: (url) => /\/status\/(\d+)/.exec(url || '')?.[1] || url,
+
+  /** The account's own posts on its profile (reposts of other accounts are left out). */
+  async existing(page, account, { limit = 30 } = {}) {
+    const name = account.handle?.replace(/^@/, '');
+    if (!name) return [];
+    const rows = await listTiles(page, `https://x.com/${name}`, `article a[href*="/${name}/status/" i]`, limit * 3);
+    const own = new RegExp(`/${name}/status/(\\d+)$`, 'i');
+    return uniquePosts(rows.map((r) => {
+      const id = own.exec(r.href.split('?')[0])?.[1];
+      if (!id) return null;
+      return {
+        key: id,
+        url: `https://x.com/${name}/status/${id}`,
+        kind: r.video ? 'video' : r.photo ? 'image' : 'text',
+        title: tileTitle(r.body),
+        // A post id starts with the time it was made.
+        postedAt: postDate(Number((BigInt(id) >> 22n) + 1288834974657n)),
+      };
+    }), limit);
   },
 };

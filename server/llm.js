@@ -1,5 +1,8 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
 import { get, run, all } from './db.js';
+import { OPTIONS } from './config.js';
 import { decrypt } from './crypto.js';
 import { platforms } from './platforms/index.js';
 
@@ -81,6 +84,8 @@ export async function testKey(apiKey) {
 
 export function describe(err) {
   if (err instanceof AiUnavailable) return err.message;
+  // With no saved key and nothing signed in on this machine, the SDK only finds out when it sends.
+  if (/Could not resolve authentication method/i.test(err?.message || '')) return 'No API key saved. Add one under Settings → API keys.';
   if (err instanceof Anthropic.AuthenticationError) return 'The API key was rejected. Check it in Settings.';
   if (err instanceof Anthropic.PermissionDeniedError) return 'This API key is not allowed to use that model.';
   if (err instanceof Anthropic.NotFoundError) return 'That model is not available to this API key. Pick another in Settings.';
@@ -106,9 +111,10 @@ export function logUsage(userId, purpose, model, usage) {
  * One request, one JSON object back.
  * @returns {Promise<object>} the parsed answer
  */
-async function askJson(userId, purpose, { system, prompt, schema, maxTokens = 8000 }) {
+async function askJson(userId, purpose, { system, prompt, schema, maxTokens = 8000, effort = 'low', asked = false }) {
   const user = get('SELECT * FROM users WHERE id = ?', userId);
-  if (!user?.ai_enabled) throw new AiUnavailable('AI assist is turned off in Settings.');
+  // The background helpers run only with AI assist on. Something the person pressed a button for needs just a key.
+  if (!asked && !user?.ai_enabled) throw new AiUnavailable('AI assist is turned off in Settings.');
   const { client, model } = credentials(userId);
 
   const params = {
@@ -116,8 +122,8 @@ async function askJson(userId, purpose, { system, prompt, schema, maxTokens = 80
     max_tokens: maxTokens,
     system,
     messages: [{ role: 'user', content: prompt }],
-    // These are small lookups, so the lowest effort keeps thinking tokens down.
-    output_config: { effort: 'low', format: { type: 'json_schema', schema } },
+    // Most of these are small lookups, so the lowest effort keeps thinking tokens down.
+    output_config: { effort, format: { type: 'json_schema', schema } },
   };
 
   let response;
@@ -226,6 +232,78 @@ export async function writeSuggestions(userId, facts) {
     maxTokens: 4000,
   });
   return suggestions.slice(0, 5).map((s) => ({ title: String(s.title).slice(0, 120), detail: String(s.detail).slice(0, 600) }));
+}
+
+/** Throws AiUnavailable when there is no key to run a model on. */
+export function ready(userId) {
+  if (!OPTIONS.aiStandIn) credentials(userId);
+}
+
+/**
+ * Whole campaigns for the project, written from its numbers: text, format,
+ * platforms, and a library video or the scenes of a new one.
+ * @returns {Promise<object[]>} ideas as the model wrote them; drafts.js checks and tidies each one
+ */
+export async function writeCampaigns(userId, facts, count, platformIds) {
+  if (OPTIONS.aiStandIn) {
+    // Tests swap the model for a script, so they need no key and spend nothing.
+    const standIn = await import(pathToFileURL(path.resolve(OPTIONS.aiStandIn)).href);
+    return standIn.campaigns(facts, count);
+  }
+  const text = { type: 'string' };
+  const { campaigns } = await askJson(userId, 'campaigns', {
+    asked: true,
+    effort: 'medium',
+    maxTokens: 16000,
+    system:
+      'You plan the next social media campaigns for one creator or brand, from their own results. '
+      + 'You are given the campaigns they sent with each post\'s numbers, the posts that were on their accounts before (earlierPosts), findings worked out from those numbers, the videos in their library, and their connected accounts with the formats each takes.\n\n'
+      + `Write exactly ${count} campaign${count === 1 ? '' : 's'}, ready to post${count === 1 ? '' : ', each on a different subject or angle'}. For each one:\n`
+      + '- name: a short working name, at most 8 words.\n'
+      + '- why: one or two plain sentences naming the numbers the idea rests on (which post or campaign did well, on which platform, in which format). With little data, say what posting it will teach them. Never invent a result.\n'
+      + '- format: "video", "picture" (one frame of the video) or "text".\n'
+      + '- platforms: where it goes, chosen from their connected accounts, and only platforms that take that format.\n'
+      + '- title: the hook, at most 90 characters, no hashtags. It is the first line of the post and the YouTube title.\n'
+      + '- description: the post text, one to four short sentences in the voice of their own earlier text, ending with a question or a call to action where that fits. No hashtags here.\n'
+      + '- hashtags: three to six, separated by spaces, each starting with #. Reuse the ones attached to their better posts.\n'
+      + '- For "video" and "picture", give the video one of two ways. Either videoId: a library video that fits the idea and has been posted little (never the same video in two campaigns), with scenes []. Or scenes for a new video, with videoId null: three to six text scenes that open on the hook and end on the call to action, 10 to 25 seconds in total. A scene has a headline of at most 8 words (wrap the words to emphasise in *asterisks*), and may have a kicker (a few words above it), a body sentence, up to four bullets, and seconds (use 0 to let the length follow the text). Use empty strings and empty lists for what a scene does not use.\n'
+      + '- For "text": videoId null and scenes [].\n\n'
+      + 'Lean on what worked (subject, platform, format) without copying an old post word for word. Most campaigns should use what performs best; one may be an experiment with something untried, and its why says so. '
+      + 'Write in the language of their existing posts. Do not promise offers, quote people, or state facts about the brand or its products that are not in the data.',
+    prompt: `Their results and material, as JSON:\n${JSON.stringify(facts, null, 1)}`,
+    schema: {
+      type: 'object',
+      properties: {
+        campaigns: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: text, why: text,
+              format: { type: 'string', enum: ['video', 'picture', 'text'] },
+              platforms: { type: 'array', items: { type: 'string', enum: platformIds } },
+              title: text, description: text, hashtags: text,
+              videoId: { type: ['integer', 'null'] },
+              scenes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: { kicker: text, headline: text, body: text, bullets: { type: 'array', items: text }, seconds: { type: 'number' } },
+                  required: ['kicker', 'headline', 'body', 'bullets', 'seconds'],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ['name', 'why', 'format', 'platforms', 'title', 'description', 'hashtags', 'videoId', 'scenes'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['campaigns'],
+      additionalProperties: false,
+    },
+  });
+  return Array.isArray(campaigns) ? campaigns : [];
 }
 
 /** Last resort for analytics: read the numbers out of the page text. */
