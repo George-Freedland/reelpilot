@@ -49,15 +49,75 @@ function freePort() {
   });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A process that crashed or was killed has a signal and no exit code.
+export const hasExited = (proc) => proc.exitCode !== null || proc.signalCode !== null;
+
+/** Resolves true once the process is gone, or false after `timeoutMs`. */
+export function waitForExit(proc, timeoutMs) {
+  if (hasExited(proc)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onExit = () => { clearTimeout(timer); resolve(true); };
+    const timer = setTimeout(() => { proc.off('exit', onExit); resolve(false); }, timeoutMs);
+    proc.once('exit', onExit);
+  });
+}
+
+// On macOS every running Chrome keeps a temporary clone of the app and removes
+// it just after it quits. A Chrome started in that moment can load its libraries
+// from the clone being removed, and macOS kills it ("Google Chrome quit
+// unexpectedly"). All accounts share the one app, so across all of them a start
+// waits until no Chrome is quitting and the last one has had time to tidy up.
+const SETTLE_MS = 2000;
+
+export function createStartGate(settleMs = SETTLE_MS) {
+  let queue = Promise.resolve(); // starts, one at a time
+  let starting = Promise.resolve(); // the start in progress, if any
+  let quitting = 0;
+  let lastExit = 0;
+  return {
+    exited() { lastExit = Date.now(); },
+    /** Runs `fn`, which starts a Chrome, when it is safe to. */
+    start(fn) {
+      const job = queue.then(async () => {
+        while (quitting > 0 || Date.now() - lastExit < settleMs) await sleep(50);
+        const started = Promise.resolve().then(fn);
+        starting = started.catch(() => {});
+        return started;
+      });
+      queue = job.catch(() => {});
+      return job;
+    },
+    /** Runs `fn`, which quits a Chrome, once no other one is halfway through starting. */
+    async quit(fn) {
+      quitting += 1;
+      try {
+        await starting;
+        return await fn();
+      } finally {
+        lastExit = Date.now();
+        quitting -= 1;
+      }
+    },
+  };
+}
+
+const gate = createStartGate();
+export const startChrome = gate.start;
+export const quitChrome = gate.quit;
+
+class ChromeDied extends Error {}
+
 async function waitForDevtools(port, proc, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (proc.exitCode !== null) throw new Error('Chrome closed before it finished starting.');
+    if (hasExited(proc)) throw new ChromeDied('Chrome closed before it finished starting.');
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json/version`);
       if (res.ok) return;
     } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 200));
+    await sleep(200);
   }
   throw new Error('Chrome did not start in time.');
 }
@@ -92,26 +152,31 @@ class Session {
     if (this.closed) return;
     this.closed = true;
     if (open.get(this.accountId) === this) open.delete(this.accountId);
-    try {
-      // Ask Chrome to quit itself so cookies are flushed to the profile.
-      const cdp = await this.browser.newBrowserCDPSession();
-      await cdp.send('Browser.close');
-    } catch { /* already gone */ }
-    await new Promise((resolve) => {
-      if (this.proc.exitCode !== null) return resolve();
-      const timer = setTimeout(() => {
-        this.proc.kill('SIGKILL');
-        resolve();
-      }, 5000);
-      this.proc.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
+    await gate.quit(async () => {
+      if (hasExited(this.proc)) return;
+      // Ask Chrome to quit itself so cookies are flushed to the profile. A hung
+      // Chrome never answers, so the wait is on the process, not on the reply.
+      this.browser.newBrowserCDPSession().then((cdp) => cdp.send('Browser.close')).catch(() => { /* already gone */ });
+      if (await waitForExit(this.proc, 8000)) return;
+      this.proc.kill('SIGKILL');
+      // Its profile must be free before the next Chrome opens it.
+      await waitForExit(this.proc, 5000);
     });
   }
 }
 
-async function launch(accountId, { headless = false, url = 'about:blank' } = {}) {
+/** Starts the account's Chrome. One that dies while starting is tried once more. */
+async function launch(accountId, options) {
+  try {
+    return await gate.start(() => launchOnce(accountId, options));
+  } catch (err) {
+    if (!(err instanceof ChromeDied)) throw err;
+    console.warn(`[browser ${accountId}] Chrome closed while starting. Trying once more.`);
+    return gate.start(() => launchOnce(accountId, options));
+  }
+}
+
+async function launchOnce(accountId, { headless = false, url = 'about:blank' } = {}) {
   const dir = profileDir(accountId);
   fs.mkdirSync(dir, { recursive: true });
   // A crashed Chrome leaves a lock behind that blocks the next start.
@@ -132,6 +197,7 @@ async function launch(accountId, { headless = false, url = 'about:blank' } = {})
   args.push(url);
   const proc = spawn(findChrome(), args, { stdio: 'ignore' });
   proc.once('error', () => {});
+  proc.once('exit', gate.exited);
   try {
     await waitForDevtools(port, proc);
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
@@ -140,6 +206,7 @@ async function launch(accountId, { headless = false, url = 'about:blank' } = {})
     return session;
   } catch (err) {
     proc.kill('SIGKILL');
+    if (proc.pid) await waitForExit(proc, 5000);
     throw err;
   }
 }

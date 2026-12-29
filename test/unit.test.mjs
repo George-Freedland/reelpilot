@@ -319,3 +319,38 @@ test('a draft asks the project generator for its video only when the project has
   const fromLibrary = shapeDraft({ ...idea, videoId: 7 }, accounts, [{ id: 7 }], new Set(), { generator: true });
   assert.deepEqual([fromLibrary.videoId, fromLibrary.studio], [7, null], 'a library video wins over the generator');
 });
+
+test('a Chrome only starts once no other one is quitting and the last has settled', async () => {
+  const { createStartGate } = await import('../server/browser/manager.js');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const gate = createStartGate(200);
+  const seen = [];
+  let quitAt;
+  const quit = gate.quit(async () => { seen.push('quitting'); await wait(100); seen.push('quit'); quitAt = Date.now(); });
+  const first = gate.start(async () => { seen.push('first'); assert.ok(Date.now() - quitAt >= 190); await wait(80); seen.push('first up'); });
+  const second = gate.start(async () => { seen.push('second'); });
+  await Promise.all([quit, first, second]);
+  assert.deepEqual(seen, ['quitting', 'quit', 'first', 'first up', 'second']);
+
+  // Quitting holds off while another Chrome is halfway through starting.
+  const order = [];
+  const starting = gate.start(async () => { order.push('start'); await wait(100); order.push('up'); });
+  await wait(20);
+  await Promise.all([starting, gate.quit(async () => { order.push('quit'); })]);
+  assert.deepEqual(order, ['start', 'up', 'quit']);
+
+  await assert.rejects(gate.start(async () => { throw new Error('no'); }), /no/);
+  assert.equal(await gate.start(async () => 'ok'), 'ok', 'a failed start does not block the next one');
+});
+
+test('a process killed by a signal counts as gone', async () => {
+  const { spawn } = await import('node:child_process');
+  const { hasExited, waitForExit } = await import('../server/browser/manager.js');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  assert.equal(await waitForExit(child, 50), false);
+  child.kill('SIGKILL');
+  assert.equal(await waitForExit(child, 5000), true);
+  assert.equal(child.exitCode, null);
+  assert.equal(hasExited(child), true);
+  assert.equal(await waitForExit(child, 5000), true);
+});

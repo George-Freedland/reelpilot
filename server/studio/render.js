@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { findChrome } from '../browser/manager.js';
+import { findChrome, startChrome, quitChrome } from '../browser/manager.js';
 
 // Turns a storyboard (a list of text scenes) into an MP4.
 // The scenes are one HTML page whose look at any moment is a pure function of
@@ -247,7 +247,7 @@ async function render(sb, outFile, { onProgress, signal } = {}) {
 
   let browser;
   try {
-    browser = await chromium.launch({ executablePath: findChrome(), headless: true, args: ['--hide-scrollbars', '--force-device-scale-factor=1'] });
+    browser = await startChrome(() => chromium.launch({ executablePath: findChrome(), headless: true, args: ['--hide-scrollbars', '--force-device-scale-factor=1'] }));
     const context = await browser.newContext({ viewport: { width: sb.width, height: sb.height }, deviceScaleFactor: 1 });
     const page = await context.newPage();
     await page.setContent(storyboardHtml(sb), { waitUntil: 'load' });
@@ -270,6 +270,6 @@ async function render(sb, outFile, { onProgress, signal } = {}) {
     fs.rmSync(temp, { force: true });
     throw err;
   } finally {
-    await browser?.close().catch(() => {});
+    if (browser) await quitChrome(() => browser.close()).catch(() => {});
   }
 }
