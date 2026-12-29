@@ -501,7 +501,7 @@ const TOOL_RUNNERS = {
     const earlier = every.filter((r) => r.imported).sort((a, b) => (b.views || 0) - (a.views || 0));
     const tally = (list) => ({
       posts: list.length,
-      ...Object.fromEntries(['views', 'likes', 'comments', 'shares'].map((k) => [k, list.reduce((n, r) => n + (r[k] || 0), 0)])),
+      ...Object.fromEntries(['views', 'likes', 'comments', 'shares'].map((k) => [k, list.some((r) => r[k] != null) ? list.reduce((n, r) => n + (r[k] || 0), 0) : null])),
     });
     const group = (key, name) => Object.values(rows.reduce((acc, r) => {
       (acc[r[key]] ||= { name: name(r), rows: [] }).rows.push(r);

@@ -17,6 +17,7 @@ You start a **campaign** once and ReelPilot sends it to Instagram, TikTok, YouTu
 - **Live status.** Every post shows where it is. If one fails, the rest still go out; you retry that one, or post it yourself and paste the link.
 - **Analytics.** Views, likes, comments and shares are read from each post every hour, every 12 or 24 hours, or when you press a button.
 - **Earlier posts.** ReelPilot can read in the posts that were already on an account before you connected it, so the numbers cover your whole account and not just what ReelPilot sent.
+- **Comments on your posts.** What people write under each post is read along with the numbers and shown in Analytics.
 - **History.** Every campaign you have sent, with its views, likes, comments and shares, and how it did against your average.
 - **Suggestions.** After each analytics run ReelPilot tells you what your own numbers say to post next.
 - **Draft campaigns (optional).** Press **Write 1**, **5** or **10** and AI writes that many complete campaigns from your analytics. They wait as drafts; you press **Launch**. It needs your own Anthropic API key.
@@ -154,6 +155,12 @@ Collection only happens while ReelPilot is running. Each reading opens the post'
 
 These come straight from your numbers and cost nothing. They say so when there is too little data to compare. With **AI assist** turned on in Settings, a model also writes a few ideas for the next campaign from the same numbers, at most twice a day per project, on your own API key.
 
+### Comments people leave
+
+Each reading also picks up what people wrote under your posts, up to 50 comments per post. **Latest comments** in Analytics lists them across all posts, newest first. Click a post's comment count to read only that post's comments.
+
+A dash (–) means a number could not be read; 0 means the platform says there are none. Replies to a comment are counted, but on YouTube and Instagram their text is not read. On a busy Instagram post only the first batch of comments may be picked up. Comments are stored in your own data folder and are not sent to the AI model.
+
 ### Posts that were already on your accounts
 
 Tick **Include existing posts in analytics** when you add an account, or press **Import existing posts** next to an account later. ReelPilot opens that account's own profile, lists its 30 newest posts and reads each one's numbers. Nothing is changed on the platform.
@@ -271,6 +278,8 @@ Sites change their pages often, so do a **dry run** per platform and format firs
 | YouTube | Video published; Shorts feed browsed for the warm-up |
 | TikTok | Runs to the end, but TikTok accepted two test posts and never showed them on the account, so they ended as "Check needed". The same account was later shown TikTok's "prove you are a person" puzzle, which is the likely reason. Treat TikTok posting as unproven. For You feed browsed for the warm-up. |
 | LinkedIn | Written from how the site is built; not yet run on the real site in any format |
+
+Reading comments was checked on real YouTube, Instagram and X posts, with up to three comments each. It has not been run on real TikTok or LinkedIn posts, so treat those two as unproven. The whole path is tested on the Sandbox.
 
 Reading in existing posts was checked on real profiles for Instagram, X and YouTube (the list of posts with their dates and titles). The TikTok test account had no posts to list and LinkedIn has not been run, so treat those two as unproven. Draft campaigns are tested with a scripted stand-in for the model.
 

@@ -319,6 +319,22 @@ addColumn('campaigns', 'account_id', 'INTEGER');
 addColumn('accounts', 'import_existing', 'INTEGER NOT NULL DEFAULT 0');   // read them in once the account is connected
 addColumn('accounts', 'imported_at', 'TEXT');
 
+// What people wrote under each post. Kept once read; a comment that is edited is updated in place.
+db.exec(`
+CREATE TABLE IF NOT EXISTS post_comments (
+  id INTEGER PRIMARY KEY,
+  post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,                            -- the platform's own id for the comment
+  author TEXT NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  likes INTEGER,
+  replies INTEGER,
+  posted_at TEXT,                               -- rough where the site only says "3 days ago"
+  first_seen_at TEXT NOT NULL,
+  UNIQUE (post_id, key)
+);`);
+addColumn('posts', 'comments_checked_at', 'TEXT');
+
 // Campaigns that are written but not started: each one is launched (or removed) by the person.
 db.exec(`
 CREATE TABLE IF NOT EXISTS drafts (

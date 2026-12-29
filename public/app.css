@@ -284,3 +284,9 @@ label.inline select { width: auto; }
 .history .bar i { display: block; height: 100%; background: var(--accent); }
 @media (max-width: 700px) { .history .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .note.ok { border-color: var(--ok); }
+
+/* comments people left on the posts */
+.comments { list-style: none; margin: 0; padding: 0; }
+.comments li { padding: 10px 0; border-top: 1px solid var(--line); }
+.comments:first-of-type li:first-child { border-top: 0; }
+.comments .said { white-space: pre-wrap; overflow-wrap: anywhere; margin: 2px 0; }

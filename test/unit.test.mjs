@@ -354,3 +354,54 @@ test('a process killed by a signal counts as gone', async () => {
   assert.equal(hasExited(child), true);
   assert.equal(await waitForExit(child, 5000), true);
 });
+
+const { agoToDate, instagramComments, tiktokComments, tidyComments } = await import('../server/platforms/comments.js');
+
+test('a comment\'s age is read in the ways sites write it', () => {
+  const at = Date.UTC(2026, 11, 29);
+  const days = (text) => { const d = agoToDate(text, at); return d && Math.round((at - new Date(d)) / 864e4) / 10; };
+  assert.equal(days('3 days ago (edited)'), 3);
+  assert.equal(days('2w'), 14);
+  assert.equal(days('1 month ago'), 30);
+  assert.equal(days('1mo'), 30);
+  assert.equal(days('12 hours ago'), 0.5);
+  assert.equal(days('yesterday'), null);
+  assert.equal(days(''), null);
+});
+
+test('Instagram and TikTok comments are read from their page data, and a missing list is not an empty one', () => {
+  const node = { pk: '17', user: { username: 'ana' }, text: 'So good', comment_like_count: 2, child_comment_count: 1, created_at: 1798487776 };
+  const code = 'Dhg9rsMBgo0'; // post 4062518147109227060
+  const list = (nodes, id = 'POLARIS_4062518147109227060') => ({ data: { comments_media: { id, comments_connection: { edges: nodes.map((n) => ({ node: n })) } }, other: { caption: { text: 'My caption' } } } });
+  const someoneElses = list([{ ...node, pk: '99' }], 'POLARIS_4060457878378513997');
+  const ig = instagramComments([someoneElses, list([node])], code);
+  assert.deepEqual(tidyComments([...ig, ...ig], 50), [{ key: '17', author: '@ana', text: 'So good', likes: 2, replies: 1, postedAt: new Date(1798487776000).toISOString() }]);
+  assert.deepEqual(instagramComments([list([])], code), []);
+  assert.equal(instagramComments([someoneElses], code), null);
+  assert.equal(instagramComments([{ data: { caption: { text: 'x' } } }], code), null);
+  assert.equal(tiktokComments([{ comments: [{ cid: '5', user: { unique_id: 'bo' }, text: 'ha', digg_count: 0 }] }])[0].author, '@bo');
+  assert.deepEqual(tiktokComments([{ comments: null }]), []);
+  assert.equal(tiktokComments([]), null);
+});
+
+test('comments are kept, updated, and dropped only after a complete reading', async () => {
+  const { all, run } = await import('../server/db.js');
+  const { saveComments } = await import('../server/worker.js');
+  const id = (sql, ...args) => Number(run(sql, ...args).lastInsertRowid);
+  const user = id("INSERT INTO users (email, name, password_hash) VALUES ('c@example.com', 'C', 'x')");
+  const project = id("INSERT INTO projects (user_id, name) VALUES (?, 'C')", user);
+  const account = id("INSERT INTO accounts (project_id, platform, label) VALUES (?, 'youtube', 'C')", project);
+  const campaign = id("INSERT INTO campaigns (project_id, name) VALUES (?, 'C')", project);
+  const post = id("INSERT INTO posts (campaign_id, project_id, account_id, platform, kind, status) VALUES (?, ?, ?, 'youtube', 'video', 'published')", campaign, project, account);
+  const c = (key, text) => ({ key, author: '@a', text, likes: 0, replies: 0, postedAt: null });
+  const texts = () => all('SELECT text FROM post_comments WHERE post_id = ? ORDER BY key', post).map((r) => r.text);
+  saveComments(post, [c('1', 'one'), c('2', 'two')], 2);
+  saveComments(post, [c('1', 'one, edited')], 2);
+  assert.deepEqual(texts(), ['one, edited', 'two'], 'a partial reading removes nothing');
+  saveComments(post, [c('1', 'one')], 1);
+  assert.deepEqual(texts(), ['one']);
+  saveComments(post, [], null);
+  assert.deepEqual(texts(), ['one'], 'an unknown count removes nothing');
+  saveComments(post, [], 0);
+  assert.deepEqual(texts(), []);
+});

@@ -1,4 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
+import { captureJson, instagramComments, tidyComments } from './comments.js';
 import { countsFromText, parseCount, profileLinks, newPostLink, clickInViewport, commentOnClip, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
@@ -136,6 +137,26 @@ export default {
       if (views !== null) out.views = views;
     }
     return out;
+  },
+
+  /** The comments on the post's own page, from the data Instagram sends that page. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const code = postId(post.post_url);
+    const heard = captureJson(page, /instagram\.com\/(?:graphql|api\/graphql)/);
+    let inPage = [];
+    let received = [];
+    try {
+      // A /reel/ address opens the endless Reels feed, which has no comments in it; /p/ is the post alone.
+      await page.goto(`https://www.instagram.com/p/${code}/`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForTimeout(4000);
+      inPage = await page.evaluate(() => [...document.querySelectorAll('script[type="application/json"]')]
+        .map((s) => s.textContent).filter((t) => t.includes('comments_connection')));
+    } finally {
+      received = await heard.stop();
+    }
+    const parsed = inPage.map((t) => { try { return JSON.parse(t); } catch { return null; } }).filter(Boolean);
+    const rows = instagramComments([...parsed, ...received], code);
+    return rows && tidyComments(rows, limit);
   },
 
   postKey: (url) => postId(url || ''),

@@ -414,10 +414,28 @@ try {
   // --- campaign history ----------------------------------------------------------------------
   const history = (await call('GET', `/api/projects/${project.id}/campaigns`)).campaigns.filter((c) => c.totals.posts);
   assert.ok(history.length >= 6, 'every campaign that published is in the history');
-  assert.ok(history.every((c) => ['views', 'likes', 'comments', 'shares'].every((k) => Number.isFinite(c.totals[k]))));
+  // A campaign whose posts have not been read yet has no totals, rather than totals of 0.
+  assert.ok(history.every((c) => ['views', 'likes', 'comments', 'shares'].every((k) => (c.posts.some((p) => p[k] != null) ? Number.isFinite(c.totals[k]) : c.totals[k] === null))));
   assert.ok(history.some((c) => c.totals.views > 0));
   assert.ok(!history.some((c) => c.posts.every((p) => p.status === 'dry_run_ok')), 'dry runs are not history');
   step(`past campaigns are listed with their totals (${history.length} campaigns, ${history.reduce((n, c) => n + c.totals.views, 0)} views)`);
+
+  // --- what people wrote ------------------------------------------------------------------------
+  const talked = posts[0].id;
+  // The pretend viewers comment as the views grow, about one for every 67.
+  const said = await waitFor('comments on a post', async () => {
+    await call('POST', `/api/posts/${talked}/metrics`);
+    const d = await call('GET', `/api/posts/${talked}/comments`);
+    return d.comments.length >= 2 && d;
+  }, 180000);
+  assert.equal(said.comments.length, said.post.comments, 'every comment the page counts was read');
+  assert.ok(said.comments.some((c) => c.author === '@viewer2' && c.text === 'Is this <b>real</b>? & how?'));
+  await call('POST', `/api/posts/${talked}/metrics`);
+  const again = (await call('GET', `/api/posts/${talked}`)).comments;
+  assert.equal(new Set(again.map((c) => c.author)).size, again.length, 'reading twice does not list a comment twice');
+  const latest = (await call('GET', `/api/projects/${project.id}/analytics`)).comments;
+  assert.ok(latest.some((c) => c.post_id === talked && c.campaign_name && c.post_url));
+  step(`the comments people left are read and listed (${again.length} on one post)`);
 
   // --- signed-out account ---------------------------------------------------------------
   fs.rmSync(profile, { recursive: true, force: true });

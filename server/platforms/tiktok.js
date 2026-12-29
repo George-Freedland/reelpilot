@@ -1,4 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
+import { captureJson, tidyComments, tiktokComments } from './comments.js';
 import { parseCount, profileLinks, newPostLink, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 const HUMAN_CHECK = 'TikTok is asking this account to prove a person is there (a puzzle). ReelPilot does not solve these. Open the account with Connect on the Accounts page, solve it yourself in that window, then try again.';
@@ -166,6 +167,23 @@ export default {
       return out;
     });
     return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, parseCount(v)]));
+  },
+
+  /** The comments, from the list the video's page asks TikTok for. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const heard = captureJson(page, /tiktok\.com\/api\/comment\/list\/\?/);
+    let payloads = [];
+    try {
+      await page.goto(post.post_url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForTimeout(3500);
+      // Some layouts ask for the list only once its panel is opened.
+      await clickInViewport(page, '[data-e2e="comment-icon"], [data-e2e="browse-comment-icon"]').catch(() => {});
+      await page.waitForTimeout(2500);
+    } finally {
+      payloads = await heard.stop();
+    }
+    const rows = tiktokComments(payloads);
+    return rows && tidyComments(rows, limit);
   },
 
   postKey: (url) => videoId(url || ''),

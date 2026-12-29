@@ -1,4 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
+import { tidyComments } from './comments.js';
 import { countsFromText, profileLinks, newPostLink, listTiles, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
@@ -99,6 +100,32 @@ export default {
     });
   },
 
+  /** The replies under the post, on the page that metrics() left open. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const own = /\/status\/(\d+)/.exec(post.post_url)?.[1];
+    if (!own) return null;
+    const found = new Map();
+    let sawPost = false;
+    // X keeps only the replies near the screen in the page, so they are picked up while scrolling.
+    for (let round = 0, idle = 0; round < 15 && idle < 3 && found.size < limit; round += 1) {
+      const { rows, end } = await page.evaluate(readPosts, own);
+      const at = rows.findIndex((r) => r.key === own);
+      if (at >= 0) sawPost = true;
+      const before = found.size;
+      // What sits above the post is the conversation it answers, not a reply to it.
+      if (sawPost) for (const r of rows.slice(at + 1)) if (!found.has(r.key)) found.set(r.key, r);
+      idle = found.size === before ? idle + 1 : 0;
+      if (end) break;
+      await page.mouse.wheel(0, 1400);
+      await page.waitForTimeout(1300);
+    }
+    if (!found.size) return null;
+    return tidyComments([...found.values()].map((r) => ({
+      ...r, likes: countsFromText(r.labels, { n: 'likes?' }).n ?? 0, replies: countsFromText(r.labels, { n: 'repl(?:y|ies)' }).n ?? 0,
+      postedAt: idDate(r.key),
+    })), limit);
+  },
+
   postKey: (url) => /\/status\/(\d+)/.exec(url || '')?.[1] || url,
 
   /** The account's own posts on its profile (reposts of other accounts are left out). */
@@ -115,9 +142,31 @@ export default {
         url: `https://x.com/${name}/status/${id}`,
         kind: r.video ? 'video' : r.photo ? 'image' : 'text',
         title: tileTitle(r.body),
-        // A post id starts with the time it was made.
-        postedAt: postDate(Number((BigInt(id) >> 22n) + 1288834974657n)),
+        postedAt: idDate(id),
       };
     }), limit);
   },
 };
+
+/** A post id starts with the time it was made. */
+const idDate = (id) => postDate(Number((BigInt(id) >> 22n) + 1288834974657n));
+
+/** Runs in the page: the posts on it in order, up to where X starts suggesting other posts. */
+function readPosts(own) {
+  const stop = [...document.querySelectorAll('h1, h2, [role="heading"]')].find((el) => /^\s*(discover more|more posts)/i.test(el.textContent));
+  const rows = [];
+  for (const el of document.querySelectorAll('article')) {
+    if (stop && stop.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) break;
+    const links = [...el.querySelectorAll('a[href*="/status/"]')]
+      .map((a) => /\/(\w+)\/status\/(\d+)/.exec(a.getAttribute('href'))).filter(Boolean);
+    const link = links.find((m) => m[2] === own) || links[0];
+    if (!link) continue; // an advert has no link of its own
+    rows.push({
+      key: link[2],
+      author: `@${link[1]}`,
+      text: el.querySelector('[data-testid="tweetText"], div[lang]')?.innerText || '',
+      labels: [...el.querySelectorAll('[aria-label]')].map((e) => e.getAttribute('aria-label')).join(', '),
+    });
+  }
+  return { rows, end: !!stop };
+}

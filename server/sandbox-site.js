@@ -131,6 +131,9 @@ sandboxSite.post('/posts', (req, res) => {
   res.json({ id: Number(lastInsertRowid) });
 });
 
+// What the pretend viewers say, in turn; the second one checks that markup is shown as text.
+const REMARKS = ['This made my day', 'Is this <b>real</b>? & how?', 'Saving this for later', 'More of these please', 'The ending got me'];
+
 sandboxSite.get('/p/:id', (req, res) => {
   const post = get('SELECT * FROM sandbox_posts WHERE id = ?', req.params.id);
   if (!post) return res.status(404).send(page('Not found', '<p>No such post.</p>', me(req)));
@@ -138,7 +141,9 @@ sandboxSite.get('/p/:id', (req, res) => {
     <h2>${esc(post.title || post.file_name)}</h2>
     <p class="muted">@${esc(post.handle)} · ${esc(post.file_name)} (${(post.file_size / 1e6).toFixed(1)} MB)</p>
     <p data-test="caption" style="white-space:pre-wrap">${esc(post.caption)}</p>
-    <p data-test="stats"><b>${statLine(stats(post))}</b></p></div>`, me(req)));
+    <p data-test="stats"><b>${statLine(stats(post))}</b></p></div>
+    <div class="card"><h3>Comments</h3>${Array.from({ length: Math.min(stats(post).comments, 60) }, (_, i) => `<div data-comment="${post.id}-${i}" data-likes="${i % 4}">
+      <b>@viewer${i + 1}</b> <time datetime="${esc(post.created_at)}"></time><p>${esc(REMARKS[i % REMARKS.length])}</p></div>`).join('')}</div>`, me(req)));
 });
 
 // Comments left on the pretend feed, kept only while the app runs.

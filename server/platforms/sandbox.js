@@ -1,4 +1,5 @@
 import { BASE_URL } from '../config.js';
+import { tidyComments } from './comments.js';
 import { countsFromText, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, tileTitle } from './util.js';
 
 // A pretend social network served by ReelPilot itself (see sandbox-site.js).
@@ -53,6 +54,15 @@ export default {
     await page.goto(post.post_url, { waitUntil: 'domcontentloaded' });
     const text = await page.locator('[data-test="stats"]').innerText({ timeout: 8000 });
     return countsFromText(text, { views: 'views', likes: 'likes', comments: 'comments', shares: 'shares' });
+  },
+
+  /** The comments on the page that metrics() left open. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const rows = await page.locator('[data-comment]').evaluateAll((els) => els.map((el) => ({
+      key: el.dataset.comment, author: el.querySelector('b').innerText, text: el.querySelector('p').innerText,
+      likes: el.dataset.likes, replies: 0, postedAt: el.querySelector('time').getAttribute('datetime'),
+    })));
+    return tidyComments(rows, limit);
   },
 
   postKey: (url) => /\/p\/(\d+)/.exec(url || '')?.[1] || url,

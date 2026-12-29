@@ -1,4 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
+import { agoToDate, tidyComments } from './comments.js';
 import { parseCount, clickInViewport, textInViewport, commentOnClip, listTiles, uniquePosts, tileTitle } from './util.js';
 
 export default {
@@ -104,28 +105,54 @@ export default {
   async metrics(page, post) {
     await page.goto(post.post_url, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(2500);
-    return page.evaluate(() => {
+    const raw = await page.evaluate(() => {
       const d = window.ytInitialPlayerResponse?.videoDetails;
       const html = document.documentElement.innerHTML;
       const likeLabel = /"accessibilityText":"(?:like this video along with )?([\d.,KMB]+) (?:other people|likes)/i.exec(html)
         || /"likeCountIfIndifferent(?:Number)?":"?([\d.,KMB]+)/i.exec(html)
         || /"likeCount":"?(\d+)/.exec(html);
-      const comments = /"commentCount":\{"simpleText":"([\d.,KMB]+)"/.exec(html)
-        || /"engagementPanelCommentCount[^}]*?"simpleText":"([\d.,KMB]+)"/.exec(html);
       const micro = window.ytInitialPlayerResponse?.microformat?.playerMicroformatRenderer;
       return {
         views: d?.viewCount ?? (/"viewCount":"(\d+)"/.exec(html)?.[1] ?? null),
         likes: likeLabel?.[1] ?? null,
-        comments: comments?.[1] ?? null,
         postedAt: micro?.publishDate || micro?.uploadDate || /"(?:publishDate|uploadDate)":"([^"]+)"/.exec(html)?.[1] || null,
       };
-    }).then((raw) => ({
+    });
+    return {
       views: parseCount(raw.views),
       likes: parseCount(raw.likes),
-      comments: parseCount(raw.comments),
+      // The page is sent without its comments; they, and their count, load once scrolled to.
+      comments: await commentCount(page),
       // Used for posts that were on the channel before ReelPilot, whose date is not known otherwise.
       postedAt: raw.postedAt && !Number.isNaN(new Date(raw.postedAt).getTime()) ? new Date(raw.postedAt).toISOString() : null,
+    };
+  },
+
+  /** The comments on the page that metrics() left open. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const threads = page.locator('ytd-comments ytd-comment-thread-renderer');
+    await threads.first().waitFor({ timeout: 10000 }).catch(() => {});
+    let had = 0;
+    for (let idle = 0; idle < 3;) {
+      const n = await threads.count();
+      if (n >= limit) break;
+      idle = n === had ? idle + 1 : 0;
+      had = n;
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.waitForTimeout(1200);
+    }
+    if (!had) return null;
+    const rows = await threads.evaluateAll((els) => els.map((el) => {
+      const text = (sel) => el.querySelector(sel)?.innerText?.trim() || '';
+      const when = el.querySelector('#published-time-text a');
+      return {
+        key: /[?&]lc=([^&]+)/.exec(when?.getAttribute('href') || '')?.[1],
+        author: text('#author-text') || (el.querySelector('#author-text')?.getAttribute('href') || '').replace(/^\//, ''),
+        text: text('#content-text'), likes: text('#vote-count-middle') || '0',
+        replies: text('#more-replies') || '0', ago: when?.innerText || '',
+      };
     }));
+    return tidyComments(rows.map((r) => ({ ...r, postedAt: agoToDate(r.ago) })), limit);
   },
 
   postKey: (url) => videoKey(url || ''),
@@ -150,6 +177,26 @@ export default {
   },
 
 };
+
+/** Scrolls to the comments and reads "12 Comments". Null when they are turned off or never load. */
+async function commentCount(page) {
+  for (let tries = 0; tries < 12; tries += 1) {
+    // Moving a little each time: the section loads when it comes into view, not when it is already there.
+    const seen = await page.evaluate((n) => {
+      const box = document.querySelector('ytd-comments');
+      const top = box?.getBoundingClientRect().height ? box.getBoundingClientRect().top + window.scrollY : 700;
+      window.scrollTo(0, Math.max(0, top - 300 + (n % 2) * 200));
+      return {
+        count: box?.querySelector('#count')?.innerText?.trim() || '',
+        off: !!box?.querySelector('ytd-message-renderer')?.innerText?.trim(),
+      };
+    }, tries).catch(() => ({}));
+    if (/\d/.test(seen.count)) return parseCount(seen.count);
+    if (seen.off) return null;
+    await page.waitForTimeout(1000);
+  }
+  return null;
+}
 
 const videoKey = (url) => /(?:youtu\.be\/|shorts\/|[?&]v=)([\w-]{6,})/.exec(url)?.[1] || url;
 

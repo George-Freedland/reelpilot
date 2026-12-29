@@ -123,8 +123,8 @@ const commands = {
   async analytics({ flags }) {
     const project = await findProject(flags.project);
     const a = await api('GET', `/projects/${project.id}/analytics`);
-    console.log(`${a.totals.posts} posts, ${a.totals.views} views, ${a.totals.likes} likes, ${a.totals.comments} comments\n`);
-    table(a.campaigns.map((c) => ({ campaign: c.name, views: c.totals.views, likes: c.totals.likes, comments: c.totals.comments, platforms: c.posts.map((p) => p.platform).join(',') })));
+    console.log(`${a.totals.posts} posts, ${a.totals.views ?? '–'} views, ${a.totals.likes ?? '–'} likes, ${a.totals.comments ?? '–'} comments\n`);
+    table(a.campaigns.map((c) => ({ campaign: c.name, views: c.totals.views ?? '–', likes: c.totals.likes ?? '–', comments: c.totals.comments ?? '–', platforms: c.posts.map((p) => p.platform).join(',') })));
   },
 };
 

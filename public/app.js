@@ -74,7 +74,7 @@ function ago(t) {
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return parseTime(t).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return parseTime(t).toLocaleDateString([], { month: 'short', day: 'numeric', ...(s > 300 * 86400 ? { year: 'numeric' } : {}) });
 }
 
 const STATUS = {
@@ -427,9 +427,10 @@ const views = {
               ${c.posts.map((p) => h`<tr class="sub">
                 <td><button class="link" data-act="postDetail" data-id="${p.id}">${plat(p.platform)}</button> <span class="muted">${p.account_label} · ${KIND[p.kind]}</span>
                   ${p.post_url ? h` · <a href="${p.post_url}" target="_blank" rel="noopener">View post</a>` : h` · <span class="muted">no link saved</span>`}</td>
-                <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td>
+                <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${commentCount(p)}</td><td class="num">${num(p.shares)}</td>
                 <td class="muted small nowrap">${p.metrics_at ? ago(p.metrics_at) : 'not yet'}</td></tr>`)}`)}
           </table></div>` : h`<div class="card empty">${a.earlier.length ? 'Nothing has been published with ReelPilot yet. Your earlier posts are below.' : 'Analytics appear here once a post is published.'}</div>`}
+          ${a.totals.posts || a.earlier.length ? commentsCard(a.comments || []) : ''}
           ${earlierCard(a)}
         </div>`;
     },
@@ -614,6 +615,37 @@ function postActions(p) {
   return h`<button data-act="postDetail" data-id="${p.id}">Details</button>`;
 }
 
+// A post's comment count, which opens what the comments say.
+const commentCount = (p) => (p.comments ? h`<button class="link" data-act="postComments" data-id="${p.id}" title="Read the comments">${num(p.comments)}</button>` : num(p.comments));
+
+const commentRow = (c, where = '') => h`<li><div><b>${c.author}</b>
+    <span class="muted small">${c.posted_at ? ago(c.posted_at) : ''}${c.likes ? ` · ${num(c.likes)} like${c.likes === 1 ? '' : 's'}` : ''}${c.replies ? ` · ${num(c.replies)} repl${c.replies === 1 ? 'y' : 'ies'}` : ''}</span></div>
+  <div class="said">${c.text || h`<span class="muted">(no text: a picture, sticker or video)</span>`}</div>${where}</li>`;
+
+const COMMENTS_SHOWN = 10;
+// What people wrote, newest first, across every post of the project.
+function commentsCard(comments) {
+  const row = (c) => commentRow(c, h`<div class="muted small">${plat(c.platform)} · ${(c.imported ? c.post_title : c.campaign_name) || c.account_label} · <a href="${c.post_url}" target="_blank" rel="noopener">View post</a></div>`);
+  const rest = comments.slice(COMMENTS_SHOWN);
+  return h`<div class="card"><h2>Latest comments</h2>
+    ${comments.length ? h`<ul class="comments">${comments.slice(0, COMMENTS_SHOWN).map(row)}</ul>
+      ${rest.length ? h`<details><summary>Show ${rest.length} more</summary><ul class="comments">${rest.map(row)}</ul></details>` : ''}`
+    : h`<p class="muted" style="margin:0">What people write under your posts appears here after the next time numbers are collected.</p>`}</div>`;
+}
+
+function commentsDialog({ post, comments }) {
+  openDialog(h`
+    <div class="row"><div class="grow"><h2 style="margin:0">Comments</h2>
+      <span class="muted">${plat(post.platform)} · ${post.account_label} · <a href="${post.post_url}" target="_blank" rel="noopener">View post</a></span></div>
+      <button data-act="closeDialog">Close</button></div>
+    ${commentList(post, comments)}`);
+}
+
+// Says so when the platform counts more than ReelPilot has read: replies, or ones past the first 50.
+const commentList = (post, comments) => h`
+  ${comments.length ? h`<ul class="comments">${comments.map((c) => commentRow(c))}</ul>` : ''}
+  ${post.comments > comments.length ? h`<p class="muted small" style="margin:0">${platform(post.platform).name} counts ${num(post.comments)}; ${comments.length ? `${num(comments.length)} read so far` : 'none read yet'}. Replies to comments may be counted without being listed here.</p>` : ''}`;
+
 // Posts that were on the accounts before ReelPilot, at the bottom of Analytics.
 function earlierCard(a) {
   if (!a.earlier.length) {
@@ -634,7 +666,7 @@ function earlierCard(a) {
         ${g.posts.map((p) => h`<tr class="sub">
           <td><span class="muted">${KIND[p.kind]}</span> · ${p.title ? h`<span class="truncate" style="display:inline-block;max-width:340px;vertical-align:bottom" title="${p.title}">${p.title}</span> · ` : ''}<a href="${p.post_url}" target="_blank" rel="noopener">View post</a></td>
           <td class="muted small nowrap">${date(p.finished_at)}</td>
-          <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${num(p.comments)}</td><td class="num">${num(p.shares)}</td>
+          <td class="num">${num(p.views)}</td><td class="num">${num(p.likes)}</td><td class="num">${commentCount(p)}</td><td class="num">${num(p.shares)}</td>
           <td class="muted small nowrap">${p.metrics_at ? ago(p.metrics_at) : 'not yet'}</td></tr>`)}`)}
     </table></div>`;
 }
@@ -1034,7 +1066,7 @@ function videoDialog(video, texts) {
     </form>`);
 }
 
-function postDialog({ post, logs, metrics }) {
+function postDialog({ post, logs, metrics, comments = [] }) {
   const latest = metrics.at(-1);
   openDialog(h`
     <div class="row"><div class="grow"><h2 style="margin:0">${post.campaign_name}</h2>
@@ -1060,6 +1092,7 @@ function postDialog({ post, logs, metrics }) {
         <span class="muted small right">read ${ago(latest.captured_at)}${latest.source === 'ai' ? ' by AI' : ''} · ${metrics.length} reading${metrics.length === 1 ? '' : 's'}</span></div>` : h`<span class="muted">No numbers read yet.</span>`}
     </div>` : ''}
     ${post.kind === 'image' && post.has_picture ? h`<div><h3>Picture</h3><img class="frame" src="/api/campaigns/${post.campaign_id}/picture" alt="The picture taken from the video"></div>` : ''}
+    ${post.comments || comments.length ? h`<div><h3>Comments</h3>${commentList(post, comments)}</div>` : ''}
     <div><h3>Text used</h3>${post.title ? h`<div class="pre" style="margin-bottom:6px"><b>${post.title}</b></div>` : ''}<div class="pre">${post.caption || '(none)'}</div></div>
     <div><h3>Steps${post.ai_calls ? ` · ${post.ai_calls} AI assist call${post.ai_calls === 1 ? '' : 's'}` : ''}</h3>
       <div class="log">${logs.length ? logs.map((l) => h`<div class="${l.level}">${parseTime(l.at).toLocaleTimeString()}  ${l.message}</div>`) : 'Not started yet.'}</div></div>
@@ -1298,6 +1331,7 @@ const actions = {
 
   // posts
   async postDetail({ id }) { postDialog(await api('GET', `/posts/${id}`)); },
+  async postComments({ id }) { commentsDialog(await api('GET', `/posts/${id}/comments`)); },
   async cancelPost({ id }) { await api('POST', `/posts/${id}/cancel`); render(); },
   async retryPost({ id, real }) {
     if (real && !confirm('Run this upload again and publish it for real?')) return;

@@ -1,4 +1,5 @@
 import { uploadTimeout } from '../browser/flow.js';
+import { agoToDate, tidyComments } from './comments.js';
 import { countsFromText, uniquePosts, postDate, tileTitle } from './util.js';
 
 export default {
@@ -75,6 +76,24 @@ export default {
     });
     const likes = countsFromText(`${raw.reactions.trim()} reactions`, { likes: 'reactions' }).likes;
     return { ...fromBody, ...(Number.isFinite(likes) ? { likes } : {}) };
+  },
+
+  /** The comments on the page that metrics() left open. */
+  async comments(page, post, { limit = 50 } = {}) {
+    const items = page.locator('article.comments-comment-entity, article.comments-comment-item');
+    await items.first().waitFor({ timeout: 8000 }).catch(() => {});
+    const rows = await items.evaluateAll((els) => els.map((el) => {
+      const text = (sel) => el.querySelector(sel)?.innerText?.trim() || '';
+      return {
+        key: el.getAttribute('data-id'),
+        author: text('.comments-comment-meta__description-title, .comments-post-meta__name-text').split('\n')[0],
+        text: text('.comments-comment-item__main-content, .update-components-text'),
+        likes: text('.comments-comment-social-bar__reactions-count--cr, .comments-comment-social-bar__reactions-count') || '0',
+        ago: text('time'),
+      };
+    })).catch(() => []);
+    if (!rows.length) return null;
+    return tidyComments(rows.map((r) => ({ ...r, replies: null, postedAt: agoToDate(r.ago) })), limit);
   },
 
   postKey: (url) => /(?:activity|ugcPost|share)[:-](\d{10,})/.exec(decodeURIComponent(url || ''))?.[1] || url,

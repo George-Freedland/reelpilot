@@ -462,6 +462,36 @@ export async function cancelPost(postId) {
 
 const refreshing = new Set(); // postIds
 
+const COMMENTS_PER_POST = 50;
+
+/**
+ * Keeps the comments read for a post. `total` is the platform's own count. Ones that
+ * are gone are dropped only when that count shows the reading was complete.
+ */
+export function saveComments(postId, rows, total) {
+  for (const c of rows) {
+    run(
+      `INSERT INTO post_comments (post_id, key, author, text, likes, replies, posted_at, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (post_id, key) DO UPDATE SET author = excluded.author, text = excluded.text, likes = excluded.likes,
+         replies = excluded.replies, posted_at = COALESCE(post_comments.posted_at, excluded.posted_at)`,
+      postId, c.key, c.author, c.text, c.likes, c.replies, c.postedAt, now(),
+    );
+  }
+  if (Number.isFinite(total) && rows.length >= total) {
+    const keep = new Set(rows.map((c) => c.key));
+    for (const c of all('SELECT id, key FROM post_comments WHERE post_id = ?', postId)) if (!keep.has(c.key)) run('DELETE FROM post_comments WHERE id = ?', c.id);
+  }
+}
+
+async function readComments(platform, page, post, total) {
+  if (!platform.comments) return;
+  // Nothing to open the comments for.
+  if (total === 0) return saveComments(post.id, [], 0);
+  const rows = await platform.comments(page, post, { limit: COMMENTS_PER_POST });
+  if (rows) saveComments(post.id, rows, total);
+  else if (total) console.warn(`[comments ${post.id}] ${platform.name} shows ${total}, but none could be read.`);
+}
+
 /** Reads fresh numbers for the given posts, one browser per account. */
 export async function refreshMetrics(postIds, { onEach } = {}) {
   const posts = postIds
@@ -508,8 +538,9 @@ export async function refreshMetrics(postIds, { onEach } = {}) {
             'INSERT INTO metrics (post_id, views, likes, comments, shares, saves, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
             post.id, metrics.views, metrics.likes, metrics.comments, metrics.shares, metrics.saves, source,
           );
+          await readComments(platform, page, post, metrics.comments).catch((err) => console.error(`[comments ${post.id}]`, err.message));
         }
-        run('UPDATE posts SET metrics_checked_at = ? WHERE id = ?', now(), post.id);
+        run('UPDATE posts SET metrics_checked_at = ?, comments_checked_at = ? WHERE id = ?', now(), now(), post.id);
         emit(post.user_id, 'changed', { kind: 'metrics', id: post.id });
         onEach?.(post);
       }
@@ -537,11 +568,12 @@ export function metricsSchedule(userId) {
 /** Collects analytics now for every published post of one person. */
 export function collectMetrics(userId, projectId = null) {
   // Posts from before ReelPilot change slowly, so they are read again once a week, not on every run.
+  // One whose comments were never looked at is read straight away.
   const weekAgo = new Date(Date.now() - EARLIER_EVERY_DAYS * 86.4e6).toISOString();
   const ids = all(
     `SELECT p.id FROM posts p JOIN projects pr ON pr.id = p.project_id JOIN campaigns c ON c.id = p.campaign_id
      WHERE pr.user_id = ? AND p.status = 'published' AND p.post_url IS NOT NULL
-       AND (c.imported = 0 OR p.metrics_checked_at IS NULL OR p.metrics_checked_at < ?) ${projectId ? 'AND p.project_id = ?' : ''}`,
+       AND (c.imported = 0 OR p.metrics_checked_at IS NULL OR p.comments_checked_at IS NULL OR p.metrics_checked_at < ?) ${projectId ? 'AND p.project_id = ?' : ''}`,
     ...(projectId ? [userId, weekAgo, projectId] : [userId, weekAgo]),
   ).map((r) => r.id);
   if (!projectId) run('UPDATE users SET metrics_ran_at = ? WHERE id = ?', now(), userId);

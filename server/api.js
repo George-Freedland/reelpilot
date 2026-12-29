@@ -397,7 +397,8 @@ const POST_SELECT = `
   LEFT JOIN videos v ON v.id = x.video_id
   LEFT JOIN metrics m ON m.id = (SELECT MAX(id) FROM metrics WHERE post_id = x.id)`;
 
-const sum = (rows, key) => rows.reduce((n, r) => n + (r[key] || 0), 0);
+// Null when no post has that number, so "not known" is never shown as 0.
+const sum = (rows, key) => (rows.some((r) => r[key] != null) ? rows.reduce((n, r) => n + (r[key] || 0), 0) : null);
 const totals = (rows) => ({
   posts: rows.length, views: sum(rows, 'views'), likes: sum(rows, 'likes'), comments: sum(rows, 'comments'), shares: sum(rows, 'shares'), saves: sum(rows, 'saves'),
 });
@@ -529,12 +530,30 @@ api.get('/projects/:projectId/posts', (req, res) => {
   res.json({ posts: all(`${POST_SELECT} WHERE x.project_id = ? AND c.imported = 0 ORDER BY x.id DESC LIMIT 500`, p.id) });
 });
 
+const COMMENT_SELECT = `
+  SELECT k.id, k.post_id, k.author, k.text, k.likes, k.replies, k.posted_at, k.first_seen_at,
+    x.platform, x.post_url, x.title AS post_title, a.label AS account_label, c.name AS campaign_name, c.imported
+  FROM post_comments k
+  JOIN posts x ON x.id = k.post_id
+  JOIN campaigns c ON c.id = x.campaign_id
+  JOIN accounts a ON a.id = x.account_id`;
+const NEWEST_COMMENT = 'ORDER BY COALESCE(k.posted_at, k.first_seen_at) DESC, k.id DESC';
+
+api.get('/posts/:id/comments', (req, res) => {
+  const x = post(req);
+  res.json({
+    post: get(`${POST_SELECT} WHERE x.id = ?`, x.id),
+    comments: all(`${COMMENT_SELECT} WHERE k.post_id = ? ${NEWEST_COMMENT}`, x.id),
+  });
+});
+
 api.get('/posts/:id', (req, res) => {
   const x = post(req);
   res.json({
     post: get(`${POST_SELECT} WHERE x.id = ?`, x.id),
     logs: all('SELECT at, level, message FROM post_logs WHERE post_id = ? ORDER BY id', x.id),
     metrics: all('SELECT captured_at, views, likes, comments, shares, saves, source FROM metrics WHERE post_id = ? ORDER BY id', x.id),
+    comments: all(`${COMMENT_SELECT} WHERE k.post_id = ? ${NEWEST_COMMENT}`, x.id),
   });
 });
 
@@ -641,6 +660,8 @@ api.get('/projects/:projectId/analytics', async (req, res) => {
   res.json({
     totals: totals(posts), byPlatform, campaigns, timeline: timeline.slice(-90), schedule: worker.metricsSchedule(req.user.id),
     earlier, earlierEveryDays: worker.EARLIER_EVERY_DAYS,
+    // The newest ones across every post, earlier posts included.
+    comments: all(`${COMMENT_SELECT} WHERE x.project_id = ? ${NEWEST_COMMENT} LIMIT 100`, p.id),
     suggestions: await currentSuggestions(p.id),
   });
 });
